@@ -1,0 +1,233 @@
+# everything-rs — handoff for future sessions & agents
+
+Everything by voidtools, rebuilt clean-room in Rust. This file is the single
+source of truth: architecture, formats, syntax spec, build commands, test map,
+bug history, and what is left to do. Read this before touching any file.
+
+---
+
+## 1. Build & test (exact commands)
+
+Rust toolchain is **GNU** (`stable-x86_64-pc-windows-gnu`). `dlltool` lives in
+the mingw64 dir — builds fail without it on PATH:
+
+```bash
+export PATH="/f/backup/rust/native/mingw64/bin:$PATH"
+cargo test            # 32 tests, must stay 0 failed
+cargo build --release # -> target/release/everything-rs.exe
+```
+
+Rules: never `rustup default` / mvc toolchain, never add `.cargo/config.toml`
+linker or `--target`. Only warning allowed today: unused `tokio` dependency
+(remove it from Cargo.toml or use it).
+
+GUI launch (no computer-use here):
+```powershell
+Start-Process -FilePath "F:\downloads\a\everything-rs\target\release\everything-rs.exe" `
+  -ArgumentList 'gui','F:/downloads/a/everything-rs','--from-index','F:/downloads/a/everything-rs/target/smoke.evi'
+Get-Process everything-rs   # confirm running + MainWindowTitle "Everything"
+```
+
+CLI subcommands (clap, `src/main.rs`): `index <roots> [-e exclude] [-o out]`,
+`search <query> [-l limit] [--from-index path] [-f text|json]`,
+`gui [roots] [--from-index path]`, `watch <paths> [--index-file path]`,
+`stats [--from-index path]`.
+
+---
+
+## 2. Module map
+
+| File | Lines | Contents |
+|---|---|---|
+| `src/index.rs` | ~1203 | `FileEntry` (path/name/extension/parent/size/created/modified/accessed/attributes:u32/is_file/depth:u32), `FileIndex` (HashMap by path + dupe counts), walker `build()` (stack-based, depth-tracked), `upsert`/`remove`/`apply_changes`, `save`/`load` (binary EVRT), `sort_entries` (SortKey + Descending), `dupe_counts`, `stat_path`, filetime<->unix conversions. |
+| `src/query.rs` | ~1914 | tokenizer → parser → evaluator. See §4 for the full syntax spec. |
+| `src/gui.rs` | ~537 | Win32 GUI via windows-rs 0.101: search edit, ListView (Name/Path/Size/Ext/Modified), clipboard `CF_UNICODETEXT`, `ShellExecuteW` open, status bar. |
+| `src/watcher.rs` | ~75 | `FileWatcher` over `ReadDirectoryChangesW`, emits `ChangeBatch { added, removed }`. |
+| `src/main.rs` | ~223 | CLI wiring; gui spawns watcher thread then `gui::GuiApp::run(index)`. |
+
+windows-rs 0.101 API shapes that already compile (do not "fix" these):
+`SendMessageW(hwnd, msg: u32, wparam: Option<WPARAM>, lparam: Option<LPARAM>)`,
+`GetDlgItem(Option<HWND>, i32)`, `SetClipboardData(u32, Option<HANDLE>)` with
+`CF_UNICODETEXT.0 as u32`, `ShellExecuteW(None, PCWSTR(verb.as_ptr()), ...)`,
+`HMENU(id as *mut c_void)`, LRESULT newtypes need `.0`.
+
+---
+
+## 3. Binary DB format (EVRT v3) — exact byte layout
+
+Little-endian throughout. **Any width change here breaks `load()`** — this has
+bit us twice (see §6).
+
+```
+u32  magic   = 0x45565254 ("EVRT")
+u32  version = 3            (DB_VERSION)
+u64  count
+u64  total_size
+u64  indexed_at  (unix secs)
+u64  duration    (index build ms)
+per entry:
+  write_str path        (u32 len + bytes)
+  write_str name
+  write_str extension
+  write_str parent
+  u64 size
+  u64 created   (unix secs)
+  u64 modified
+  u64 accessed
+  u32 attributes        <-- 4 bytes, NOT 8
+  u8  is_file
+  u32 depth             <-- 4 bytes, NOT 8
+```
+
+Dupe counts: HashMap keyed `(name.to_lowercase(), size)`, files only,
+count>1 reported by `dupe:` function / `dupe_counts()`.
+
+---
+
+## 4. Search syntax spec (verified against official voidtools docs)
+
+Grammar: `[!][mods:][func:]<text>` · space=AND · `|`=OR · `!`=NOT ·
+`< >`=groups · `"..."`=quoted plain text · dashes optional in names
+(`date-modified` == `datemodified`, via `normalize()` which strips `-` + lowercases).
+
+**Tokenizer rule (`is_op_pos`/`is_break`)**: `< > | !` are operators ONLY at
+term boundaries (i==0 or after whitespace; `|` also after `<`; `>` also when
+followed by whitespace/end or after `<`). Inline uses stay inside the term:
+`size:>1mb`, `size:!5mb`, `datemodified:>2020-01-01`.
+
+**Functions (26, `KNOWN_FUNCS`)**: ext/extension, size, len/length, depth,
+datecreated/filetimecreated, datemodified/filetimemodified,
+dateaccessed/filetimeaccessed, attributes, dupe, content, name, path, parent,
+folderid, filelist, collist, runlist, thumbrunlist, listlist, … (see source).
+
+**Modifiers (`modifier_field`)**: case, nocase, wholewords, prefix, suffix,
+whole, startswith, endswith, path, file, folder, nofile, nofolder, regex,
+diacritics, ignore punctuation/whitespace, `?`-prefixed = global (applies to
+rest of search), `*` suffix on head = plain tail (`path*:a b`), `no` prefix
+negates (file/folder set `not_file`/`not_folder` flags).
+
+**Match modes** (`match_values`): Substring (default), WholeWord, Prefix,
+Suffix, Whole, StartWith, EndWith. Wildcards `*`/`?` → `wildcard_match`,
+**fully anchored** (glob-style, both ends), star crosses `\`, backtracking
+with terminal check `if pi == p.len() { return true; }` at loop top.
+
+**Sizes**: units b/kb/mb/gb/tb/pb/k; hex `0x...`; granularity window
+`size:1kb` = 1024..2047 (`value/1024 == 1/1024` style, `in_granularity`);
+`size:=1kb` exact; `size:!1kb` outside window; ranges `a..b` / `a-b` inclusive;
+ops `<= >= == != = < >` checked in that order.
+
+**Dates (`eval_date`, order matters)**:
+1. op loop (`<= >= == != = < >`) → single date value
+2. **range** `..` → both sides parse as dates → `>= lo && < hi+86400` (end day
+   inclusive); else both parse as durations → `>= now-d2 && <= now-d1`
+3. single duration → `>= now - dur` (**within-last-X semantics**, NOT
+   exactly-X-ago: `date-modified:2days` = last 2 days)
+4. constants: today / yesterday / mtd / ytd / qtd / unknown
+5. month names, weekday names → month_range / weekday_range
+6. `parse_date_value`: FILETIME hex/decimal (≥9 digits, /10_000_000), Excel
+   serial 10000..99999 (base `ymd_to_unix(1899, 12, 30)`), ISO basic `YYYYMMDD[Thh[:mm[:ss]]]`,
+   `YYMMDD` (century from now), dash/slash separated Y-M-D (4-digit year first)
+   — bare date = whole day.
+
+**Macros (`DEFAULT_FILTERS`)**: audio/doc/exe/image/video/zip. Fire ONLY when
+`func.is_none()` and term is exactly `name:` — never after a function was
+peeled (`ext:doc` = extension "doc", NOT the doc macro), and bare `doc`
+without colon is literal text.
+
+**Ext lists**: `ext:cpp;h;cs` splits on `;` (when not plain_tail), any-of.
+
+**Entities**: `&amp; &lt; &gt; &quot; &vert &sp &excl ...` + `&#65;` /
+`&#x41;`; numeric entities consume the trailing `;`; bare `&` stays literal.
+
+**Precedence**: OR lowest, then AND, then unary (`!`), then `<>` groups
+(`<a | b> c` ≠ `a | b c` — test `angle_group_changes_precedence` pins both).
+
+---
+
+## 5. Test map (32 tests, all green as of 2026-12-30)
+
+`index::tests` (7): filetime_conversion_matches_known_value,
+parent_of_strips_last_component, split_name_extracts_extension,
+sort_orders_by_key, format_size_units, dupe_counts_only_report_duplicates,
+upsert_and_remove_track_counts, binary_db_roundtrip, load_rejects_foreign_file.
+
+`query::tests` (~23): calendar_math_matches_known_dates,
+case_modifier_toggles_sensitivity, attributes_modifier, and_or_not_and_groups,
+dupe_function, angle_group_changes_precedence, duration_parsing,
+date_today_and_relative, date_iso_and_ranges, entity_decoding,
+ext_function_strips_dot, file_folder_filters, len_and_depth, macro_filters,
+path_function_vs_name_default, quoted_plain_text, size_range_and_hex,
+size_operators_and_granularity, wildcards_match_whole_name,
+whole_words_and_prefix_suffix, wildcard_star_crosses_backslash,
+regex_modifier, substring_is_default.
+
+Test helpers: `fe(name, path, ext, size, is_file)` builds a FileEntry;
+`run(query, &[FileEntry])` → match count; `ymd_to_unix(y,m,d)` for fixtures.
+When adding tests, assert the **voidtools-documented** behavior, not what the
+code happens to do.
+
+---
+
+## 6. Bug history — do not reintroduce
+
+1. **DB width mismatches** (fixed 2026-12-30): load read version as 8 bytes
+   (save writes u32), attributes as u64 (save writes u32), depth as u64 (save
+   writes u32). Symptom: "failed to fill whole buffer" / empty load. Rule:
+   every save field must have a matching-width read in load.
+2. **Macro-vs-function collision**: macro check ran on post-peel text, so
+   `ext:doc` became the doc macro. Guard: `func.is_none() && lower == "name:"`.
+3. **Tokenizer split inline operators**: `size:>1mb` became `size:` + `>1mb`.
+   Fixed by boundary rule `is_op_pos` (see §4).
+4. **eval_date missing ranges**: `datemodified:20200517..20200518` was always
+   false. Range block must run BEFORE single-duration parsing.
+5. **wildcard_match missing terminal check**: pattern ending in `*` or fully
+   consumed returned false. Fixed with `if pi == p.len() { return true; }`.
+6. **entry() test helper dropped size** (FileEntry::new defaults 0) → dupe/sort
+   tests keyed wrong. Helper now sets `e.size = size`.
+7. **nofile:/nofolder: semantics**: negation flags `not_file`/`not_folder`,
+   checked at top of eval_term; `file:`/`folder:` clear the opposite flag.
+
+---
+
+## 7. Verification evidence (2026-12-30)
+
+- `cargo test` → 32 passed / 0 failed.
+- Release exe built; CLI smoke: indexed `F:/downloads/a/everything-rs` →
+  1767 files / 712 folders / 0.06 s / 1.27 GB; `ext:rs` → 14 hits;
+  `size:>1kb | ext:toml` → 100 (limit).
+- GUI: PID 6672, window title "Everything", Responding=True;
+  screenshot `target/gui_screenshot.png` (target/ is gitignored).
+- Real Everything is NOT installed on this PC (Program Files, registry
+  uninstall keys, PATH all checked empty) → no side-by-side benchmark
+  possible; semantics verified against official docs instead.
+
+---
+
+## 8. Remaining work (priority order)
+
+1. **MFT/USN direct indexing** — real Everything reads the NTFS MFT + replays
+   the USN journal for whole-drive indexing in seconds. Current walker is
+   fine for small roots but minutes on full C:\. This is the biggest fidelity
+   gap. Entry points: `FileIndex::build` (walker) and `watcher.rs`.
+2. **Content indexing** — `content:` function parses but no file-content scan;
+   needs a background scanner + per-file content cache in the DB.
+3. **HTTP server (port 3030)** — JSON API like voidtools' (`?search=...&json=1`).
+4. **ETP server (port 2111)** — Everything Transfer Protocol (TCP, length-prefixed
+   JSON requests) for remote control.
+5. **es.exe-compatible CLI** — flag set: `-n` name only, `-path`, `-size`,
+   `-case`, `-w` whole words, `-s`/`-w` sort, `-json`, etc.
+6. **INI config** (`Everything.ini`) — settings persistence, startup options.
+7. **Everything.exe IPC** — single-instance + command passing to a running GUI.
+8. Minor: remove unused `tokio` dep (only cargo warning); DB format is custom
+   EVRT v3, not voidtools' `.db` (fine — document, don't mimic).
+
+## 9. Environment constraints (global, apply to every session)
+
+- NO SANDBOXES ever (no AppSandbox/ASB, Windows Sandbox, Docker sandbox
+  desktops) — test on the real PC.
+- Rust at `F:\backup\rust\cargo\bin`, GNU toolchain pinned; mingw64 PATH export
+  required for builds (§1).
+- Create files inside `F:\downloads\a\everything-rs`, never drive root.
+- Git commits end with:
+  `Co-Authored-By: Claude Code <noreply@anthropic.com>`
+- Prove every change with one targeted test before done.
