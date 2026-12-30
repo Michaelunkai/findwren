@@ -975,7 +975,7 @@ fn wildcard_match(hay: &str, pat: &str) -> bool {
     let mut star_h = 0usize;
 
     loop {
-        if pi == p.len() {
+        if pi == p.len() && (hi == h.len() || p.last() == Some(&'*')) {
             return true;
         }
         if pi < p.len() && p[pi] == '*' {
@@ -1758,7 +1758,10 @@ mod tests {
         let f = fe("report.final.pdf", "C:\\report.final.pdf", "pdf", 1, true);
         assert_eq!(run("*.pdf", &[f.clone()]), 1);
         assert_eq!(run("report*", &[f.clone()]), 1);
-        assert_eq!(run("rep?rt", &[f.clone()]), 1);
+        assert_eq!(run("rep?rt", &[f.clone()]), 0); // anchored at the end too
+        assert_eq!(run("rep?rt*", &[f.clone()]), 1);
+        assert_eq!(run("*.pd", &[f.clone()]), 0);
+        assert_eq!(run("*.rs", &[fe("a.rs.rs", "C:\\a.rs.rs", "rs", 1, true)]), 1);
         assert_eq!(run("re?t", &[f.clone()]), 0); // r-e-?-t cannot match "report..."
         assert_eq!(run("*.doc", &[f.clone()]), 0);
         // ? must not match a backslash

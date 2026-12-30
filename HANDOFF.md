@@ -128,7 +128,8 @@ negates (file/folder set `not_file`/`not_folder` flags).
 **Match modes** (`match_values`): Substring (default), WholeWord, Prefix,
 Suffix, Whole, StartWith, EndWith. Wildcards `*`/`?` → `wildcard_match`,
 **fully anchored** (glob-style, both ends), star crosses `\`, backtracking
-with terminal check `if pi == p.len() { return true; }` at loop top.
+with a terminal check at loop top (pattern used up AND text used up, or a
+trailing `*`).
 
 **Sizes**: units b/kb/mb/gb/tb/pb/k; hex `0x...`; granularity window
 `size:1kb` = 1024..2047 (`value/1024 == 1/1024` style, `in_granularity`);
@@ -209,7 +210,7 @@ code happens to do.
 4. **eval_date missing ranges**: `datemodified:20200517..20200518` was always
    false. Range block must run BEFORE single-duration parsing.
 5. **wildcard_match missing terminal check**: pattern ending in `*` or fully
-   consumed returned false. Fixed with `if pi == p.len() { return true; }`.
+   consumed returned false. Fixed with a terminal check (tightened in 14).
 6. **entry() test helper dropped size** (FileEntry::new defaults 0) → dupe/sort
    tests keyed wrong. Helper now sets `e.size = size`.
 7. **nofile:/nofolder: semantics**: negation flags `not_file`/`not_folder`,
@@ -231,9 +232,8 @@ code happens to do.
 12. **Whole-word search** matched every name shorter than the query.
 13. **Wildcards ignored case options**; regexes were compiled per entry.
 
-Known and left alone: `wildcard_match` is anchored at the start only, so
-`*.rs` also matches `a.rsx`. §4 says "fully anchored", but the test
-`wildcards_match_whole_name` pins `rep?rt` matching `report.final.pdf`.
+14. **Wildcards were anchored at the start only** (`*.rs` matched `a.rsx`).
+    End of pattern now also needs end of text, unless the pattern ends in `*`.
 
 ---
 
@@ -267,8 +267,7 @@ the shared sort and map building.
 
 1. **Content indexing**: `content:` reads files during the search; it needs a
    background scanner and a per-file cache.
-2. **Wildcard end anchoring**: see the note in §6.
-3. **GUI refresh** while the index changes; today a new search or F5 shows it.
+2. **GUI refresh** while the index changes; today a new search or F5 shows it.
 
 Design notes for what is done:
 
