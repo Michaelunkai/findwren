@@ -254,3 +254,140 @@ code happens to do.
 - Git commits end with:
   `Co-Authored-By: Claude Code <noreply@anthropic.com>`
 - Prove every change with one targeted test before done.
+
+## 10. Exact NTFS/MFT/USN, IPC & network constants — do not guess, do not "round"
+
+Every value below is verbatim from `src/mft.rs`, `src/ipc.rs`, `src/engine.rs`
+or the official Windows/voidtools specs. If you need one that is not listed,
+it is in the cited file at the cited line — never invent a substitute.
+
+### 10.1 FSCTL codes (DeviceIoControl on `\\.\X:` volume handle, FILE_FLAG_BACKUP_SEMANTICS not required for these)
+
+| Constant | Value | Used for |
+|---|---|---|
+| `FSCTL_CREATE_USN_JOURNAL` | `0x000900E7` | create journal if missing |
+| `FSCTL_ENUM_USN_DATA` | `0x000900B3` | full MFT scan (mft.rs:20) |
+| `FSCTL_READ_USN_JOURNAL` | `0x000900BB` | delta reads (mft.rs:21) |
+| `FSCTL_QUERY_USN_JOURNAL` | `0x000900F4` | journal metadata (mft.rs:22) |
+
+Win32 error codes that are NOT failures here:
+- `ERROR_HANDLE_EOF = 38` — end of enumeration; clean finish, stop the loop.
+- `ERROR_INVALID_USER_BUFFER = 1784` / `ERROR_INVALID_PARAMETER = 87` —
+  wrong input-struct size; retry with the other layout (see 10.2/10.3).
+
+### 10.2 MFT_ENUM_DATA input (FSCTL_ENUM_USN_DATA)
+
+V0 = **28 bytes** (try first):
+```
+[0..8]   StartFileReference   u64   (0 = scan from beginning)
+[8..16]  LowUsn               i64   (0)
+[16..24] HighUsn              i64   (i64::MAX)
+[24..26] MinMajorVersion      u16   (2)
+[26..28] MaxMajorVersion      u16   (3)
+```
+V1/V2 fallback = **36 bytes** (on 1784/87):
+```
+[0..24]  same as V0 above
+[24..28] MinMajorVersion      u32   (2)
+[28..32] MaxMajorVersion      u32   (3)
+[32..36] MaxRecordsCount      u32   (0 = unlimited)
+```
+Output buffer: first **8 bytes = NextFileReferenceNumber u64**; `0` means
+enumeration complete. Records follow at offset 8; the repo loop (mft.rs:374-399)
+reads `RecordLength u32 @off` as the stride, decodes each record, skips
+undecodable ones (e.g. v3) by length, and feeds `NextFileReferenceNumber`
+back into `[0..8]` of the input for the next call.
+
+Official per-entry MFT_ENUM output layout (for reference when wiring real data):
+`FileReferenceNumber u64`, `ParentFileReferenceNumber u64`, `Length u32`,
+`FileNameOffset u16`, `NameLength u16`, `FileName` UTF-16LE (`NameLength` bytes).
+
+### 10.3 ReadUsnJournalDataV1 input (FSCTL_READ_USN_JOURNAL) — 44 bytes
+
+```
+[0..8]   StartUsn           i64
+[8..12]  ReasonMask         u32   (0xFFFFFFFF = all reasons)
+[12..16] ReturnOnlyOnClose  u32   (0)
+[16..24] Timeout            u64   (64-bit! 32-bit V0 layout is rejected)
+[24..32] BytesToWaitFor     u64
+[32..40] UsnJournalID       u64
+[40..42] MinMajorVersion    u16   (2)
+[42..44] MaxMajorVersion    u16   (2)
+```
+Output: first **8 bytes = NextUsn i64**; records start at offset 8; loop
+`while off < n` decoding USN_RECORD_V2.
+
+### 10.4 UsnJournalData (FSCTL_QUERY_USN_JOURNAL output)
+
+```
+UsnJournalID u64, FirstUsn i64, NextUsn i64, LowestValidUsn i64,
+MaxUsn i64, MaximumSize u64, AllocationDelta u64
+```
+
+### 10.5 USN_RECORD_V2 decode — repo offsets (mft.rs:73-104, proven by tests)
+
+```
+[0..4]   RecordLength      u32   (must be >= 60)
+[4..6]   MajorVersion      u16   (must == 2; V3 = ReFS, different layout -> skip)
+[6..8]   MinorVersion      u16
+[8..16]  FileReferenceNumber    u64
+[16..24] ParentFileReferenceNumber u64
+[24..32] Usn               i64
+[32..40] Timestamp         u64   (FILETIME: 100ns ticks since the Windows epoch)
+[40..44] Reason            u32
+[44..48] Info              u32
+[52..56] FileAttributes    u32
+[56..58] FileNameLength    u16   (bytes; must be even)
+[58..60] FileNameOffset    u16   (from record start; name = UTF-16LE)
+```
+NOTE (verified against windows-sys 0.101.0, `USN_RECORD_V2` in
+`Windows/Win32/System/Ioctl/mod.rs:7166`): the official header is ALSO 60
+bytes — `SecurityId u32 @48..52`, `FileAttributes @52`, `FileNameLength @56`,
+`FileNameOffset @58`, `FileName @60`. The repo offsets above match the
+official layout exactly (repo names the `@44` field `Info`; windows-sys names
+it `SourceInfo`). No shift is needed when wiring real journal data.
+
+### 10.6 Reason / attribute flags (mft.rs:26-33)
+
+```
+USN_REASON_FILE_CREATE        0x00000100
+USN_REASON_FILE_DELETE        0x00000200
+USN_REASON_RENAME_OLD_NAME    0x00001000
+USN_REASON_RENAME_NEW_NAME    0x00002000
+FILE_ATTRIBUTE_DIRECTORY      0x00000010
+FILE_ATTRIBUTE_REPARSE_POINT  0x00000400
+```
+
+### 10.7 Volume enumeration (mft.rs:107+)
+
+`GetLogicalDriveStringsW(256, buf)`; per drive `GetDriveTypeW`:
+`2 = DRIVE_REMOVABLE`, `3 = DRIVE_FIXED` (index fixed+removable, skip
+optical/network). Drive letter, root, fs name, label, ntfs flag per volume.
+
+### 10.8 Named-pipe IPC (src/ipc.rs:13-18, src/engine.rs:453-477)
+
+```
+PIPE_NAME               r"\\.\pipe\everything-rs"
+PIPE_ACCESS_DUPLEX      0x00000003   (pipe access mode, NOT GENERIC_*)
+PIPE_TYPE_MESSAGE       4
+PIPE_READMODE_MESSAGE   2
+PIPE_WAIT               0
+PIPE_UNLIMITED_INSTANCES 255
+```
+Client: `WaitNamedPipeW(PIPE_NAME, 50)` (50 ms timeout) then `CreateFileW`.
+Server: `CreateNamedPipeW` with the flags above, `ConnectNamedPipe` per instance.
+
+### 10.9 Network servers (voidtools defaults)
+
+- **ETP** (Everything Transfer Protocol): TCP port **2111**. Framing:
+  4-byte little-endian length prefix + UTF-8 JSON payload, both directions.
+- **HTTP server**: TCP port **3030**. JSON API, e.g. `/?search=<query>&json=1`
+  (also `&path=1`, `&name=1`, `&size=1`, `&created=1`, `&modified=1`).
+
+### 10.10 EVRT v3 binary DB magic (src/index.rs, see §3)
+
+`magic u32 = 0x45565254` ("TRVE" LE), then `version u32`, `count u64`,
+`total_size u64`, `indexed_at u64`, `duration u64`; per entry: 4× write_str
+(u32 len + bytes), size/created/modified/accessed u64, attributes u32 (4 B),
+is_file u8, depth u32 (4 B). Every save field must have a matching-width load
+read (bug #1 history: depth was read as u64 while saved as u32).
