@@ -62,3 +62,37 @@ fn search_finds_indexed_files() {
 
     let _ = std::fs::remove_file(&idx);
 }
+#[test]
+fn es_flags_select_columns_and_order() {
+    let dir = std::env::temp_dir().join(format!("evrs-flags-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    for (name, size) in [("zebra One.txt", 5), ("Zebra.txt", 9), ("sub\\zebras.txt", 7)] {
+        std::fs::write(dir.join(name), vec![b'x'; size]).unwrap();
+    }
+    let idx = dir.join("i.evi");
+    let ini = dir.join("Everything.ini");
+    let run = |args: &[&str]| {
+        let out = Command::new(exe()).arg("--config").arg(&ini).args(args).output().expect("spawn");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    run(&["index", dir.to_str().unwrap(), "-o", idx.to_str().unwrap()]);
+    let search = |args: &[&str]| run(&[&["search", "--from-index", idx.to_str().unwrap()], args].concat());
+
+    assert_eq!(search(&["zebra", "-n", "-sort", "size"]), "zebra One.txt\nzebras.txt\nZebra.txt\n");
+    assert_eq!(search(&["zebra", "-n", "-w", "-sort", "size-descending"]), "Zebra.txt\nzebra One.txt\n");
+    assert_eq!(search(&["Zebra", "-n", "-case"]), "Zebra.txt\n");
+    assert_eq!(search(&["zebra", "-n", "-size", "-path", dir.join("sub").to_str().unwrap()]), format!("{:>15} zebras.txt\n", 7));
+    let sorted = search(&["zebra", "-s"]);
+    let paths: Vec<_> = sorted.lines().collect();
+    assert!(paths[0].ends_with("sub\\zebras.txt") && paths[2].ends_with("Zebra.txt"), "{sorted}");
+    let json: serde_json::Value = serde_json::from_str(&search(&["Zebra.txt", "-json", "-size", "-n"])).unwrap();
+    assert_eq!(json, serde_json::json!([{ "name": "Zebra.txt", "size": 9 }]));
+
+    // Settings persist and change later searches.
+    run(&["config", "match_case=1", "max_results=1"]);
+    assert!(std::fs::read_to_string(&ini).unwrap().contains("match_case=1\r\n"));
+    assert_eq!(search(&["zebra", "-n"]).lines().count(), 1);
+    assert_eq!(search(&["ZEBRA", "-n"]), "");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

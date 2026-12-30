@@ -1,27 +1,26 @@
 //! File index: storage, NTFS enumeration, USN journal, binary persistence.
 //!
 //! Mirrors Everything's design:
-//!  * initial scan via `FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH`
-//!  * real-time updates by reading the NTFS change journal (`FSCTL_READ_USN_JOURNAL`)
-//!  * a compact on-disk database (`.db`) with a fixed header + packed records
-//!  * results kept sorted so prefix/substring search can binary-search
+//!  * whole NTFS volumes are enumerated straight from the MFT (`ntfs.rs`)
+//!  * everything else is walked with `FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`
+//!  * a compact on-disk database with a fixed header + packed records
 
+use crate::ntfs::{self, DirTree};
+use crate::watcher::ChangeBatch;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
-    FIND_FIRST_EX_LARGE_FETCH, FIND_FIRST_EX_FLAGS, FINDEX_INFO_LEVELS, FINDEX_SEARCH_OPS,
-    FindExInfoStandard, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoStandard,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::core::PCWSTR;
 
 // ------------------------------------------------------------------ constants
@@ -39,10 +38,6 @@ pub const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0000_0800;
 pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
 pub const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x0000_2000;
 pub const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
-
-pub const USN_READ_JOURNAL: u32 = 0x0009_0048; // FSCTL_READ_USN_JOURNAL
-pub const USN_QUERY_JOURNAL: u32 = 0x0009_0044; // FSCTL_QUERY_USN_JOURNAL
-pub const USN_DELETE_JOURNAL: u32 = 0x0009_0050; // FSCTL_DELETE_USN_JOURNAL
 
 /// 100ns ticks between the Windows epoch (1601-01-01) and the Unix epoch.
 pub const FILETIME_TO_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
@@ -117,8 +112,8 @@ pub struct IndexStats {
     pub total_size: u64,
     pub indexed_at: u64,
     pub index_duration_ms: u64,
-    pub usn_journal_id: u64,
-    pub usn_records_read: u64,
+    /// How the index was built: `MFT`, `walker` or `MFT+walker`.
+    pub method: String,
 }
 
 /// Sort keys Everything exposes in the result list.
@@ -160,8 +155,8 @@ pub struct FileIndex {
     inner: RwLock<IndexInner>,
     /// Monotonic counter bumped on every mutation, so the GUI can skip re-render.
     version: AtomicU64,
-    /// Live USN reader handle, kept so the journal can be closed on drop.
-    usn: Mutex<Option<UsnState>>,
+    /// Directory trees of the MFT-indexed volumes, for the journal watcher.
+    volumes: Mutex<Vec<DirTree>>,
 }
 
 struct IndexInner {
@@ -175,6 +170,7 @@ struct IndexInner {
     sort_order: SortOrder,
     roots: Vec<PathBuf>,
     exclude: Vec<String>,
+    use_mft: bool,
 }
 
 impl FileIndex {
@@ -189,14 +185,15 @@ impl FileIndex {
                 sort_order: SortOrder::default(),
                 roots: Vec::new(),
                 exclude: Vec::new(),
+                use_mft: true,
             }),
             version: AtomicU64::new(0),
-            usn: Mutex::new(None),
+            volumes: Mutex::new(Vec::new()),
         }
     }
 
     pub fn with_config(roots: Vec<PathBuf>, exclude: Vec<String>) -> Self {
-        let mut idx = Self::new();
+        let idx = Self::new();
         {
             let mut inner = idx.inner.write().unwrap();
             inner.roots = roots;
@@ -213,6 +210,11 @@ impl FileIndex {
 
     pub fn entries(&self) -> Vec<FileEntry> {
         self.inner.read().unwrap().entries.clone()
+    }
+
+    /// Read access without cloning every entry.
+    pub fn with_entries<T>(&self, f: impl FnOnce(&[FileEntry]) -> T) -> T {
+        f(&self.inner.read().unwrap().entries)
     }
 
     pub fn len(&self) -> usize {
@@ -236,6 +238,10 @@ impl FileIndex {
         inner.sort_key = key;
         inner.sort_order = order;
         sort_entries(&mut inner.entries, key, order);
+        let inner = &mut *inner;
+        for (i, e) in inner.entries.iter().enumerate() {
+            inner.by_path.insert(e.path.clone(), i);
+        }
     }
 
     pub fn sort_config(&self) -> (SortKey, SortOrder) {
@@ -265,28 +271,8 @@ impl FileIndex {
 
     /// Insert or replace one entry. Returns true when the index changed.
     pub fn upsert(&self, entry: FileEntry) -> bool {
-        let mut inner = self.inner.write().unwrap();
-        let changed = match inner.by_path.get(&entry.path) {
-            Some(&i) => {
-                if inner.entries[i] == entry {
-                    false
-                } else {
-                    let old = std::mem::replace(&mut inner.entries[i], entry.clone());
-                    bump_dupe(&mut inner.dupe_counts, &old, -1);
-                    bump_dupe(&mut inner.dupe_counts, &entry, 1);
-                    true
-                }
-            }
-            None => {
-                let pos = inner.entries.len();
-                inner.entries.push(entry.clone());
-                inner.by_path.insert(entry.path.clone(), pos);
-                bump_dupe(&mut inner.dupe_counts, &entry, 1);
-                true
-            }
-        };
+        let changed = self.inner.write().unwrap().put(entry);
         if changed {
-            recompute_stats(&mut inner);
             self.version.fetch_add(1, Ordering::Release);
         }
         changed
@@ -294,56 +280,103 @@ impl FileIndex {
 
     /// Remove a path. Returns true when something was removed.
     pub fn remove(&self, path: &str) -> bool {
-        let mut inner = self.inner.write().unwrap();
-        let Some(&i) = inner.by_path.get(path) else {
-            return false;
-        };
-        let entry = inner.entries.swap_remove(i);
-        // swap_remove invalidates every index above i; rebuild the map.
-        inner.by_path.remove(path);
-        bump_dupe(&mut inner.dupe_counts, &entry, -1);
-        rebuild_positions(&mut inner);
-        recompute_stats(&mut inner);
-        self.version.fetch_add(1, Ordering::Release);
-        true
+        self.apply_changes(&[path.to_string()], Vec::new())
     }
 
-    /// Apply a batch of USN-style changes.
-    pub fn apply_changes(&self, removed: &[String], added: Vec<FileEntry>) {
+    /// Apply removals (folders take their contents with them), then additions.
+    /// Returns true when the index changed.
+    pub fn apply_changes(&self, removed: &[String], added: Vec<FileEntry>) -> bool {
         let mut inner = self.inner.write().unwrap();
         let mut touched = false;
+        let mut folders: HashSet<String> = HashSet::new();
         for p in removed {
-            if let Some(&i) = inner.by_path.get(p) {
-                let entry = inner.entries.swap_remove(i);
-                inner.by_path.remove(p);
-                bump_dupe(&mut inner.dupe_counts, &entry, -1);
+            if let Some(e) = inner.take(p) {
                 touched = true;
+                if !e.is_file {
+                    folders.insert(e.path);
+                }
+            }
+        }
+        if !folders.is_empty() {
+            let inside: Vec<String> = inner
+                .entries
+                .iter()
+                .filter(|e| ancestors(&e.path).any(|a| folders.contains(a)))
+                .map(|e| e.path.clone())
+                .collect();
+            for p in inside {
+                inner.take(&p);
             }
         }
         for e in added {
-            match inner.by_path.get(&e.path) {
-                Some(&i) => {
-                    if inner.entries[i] != e {
-                        let old = std::mem::replace(&mut inner.entries[i], e.clone());
-                        bump_dupe(&mut inner.dupe_counts, &old, -1);
-                        bump_dupe(&mut inner.dupe_counts, &e, 1);
-                        touched = true;
-                    }
-                }
-                None => {
-                    let pos = inner.entries.len();
-                    inner.entries.push(e.clone());
-                    inner.by_path.insert(e.path.clone(), pos);
-                    bump_dupe(&mut inner.dupe_counts, &e, 1);
-                    touched = true;
-                }
-            }
+            touched |= inner.put(e);
         }
         if touched {
-            rebuild_positions(&mut inner);
-            recompute_stats(&mut inner);
             self.version.fetch_add(1, Ordering::Release);
         }
+        touched
+    }
+
+    /// Apply a watcher batch. The file system is the source of truth: paths
+    /// reported as added that no longer exist are removed.
+    pub fn apply_batch(&self, batch: &ChangeBatch) -> bool {
+        if batch.rescan {
+            let (roots, exclude) = {
+                let inner = self.inner.read().unwrap();
+                (inner.roots.clone(), inner.exclude.clone())
+            };
+            return self.build(&roots, &exclude).is_ok();
+        }
+        let exclude = lower_excludes(&self.inner.read().unwrap().exclude);
+        let mut removed = batch.removed.clone();
+        let mut added = Vec::new();
+        for p in &batch.added {
+            if ancestors(p).any(|a| is_excluded(a, &exclude)) {
+                continue;
+            }
+            match find_path(p) {
+                Some(raw) if !raw.is_junction() => {
+                    // A folder that was moved in arrives without events for its contents.
+                    let new_folder = raw.is_dir && self.get(p).is_none();
+                    let e = raw.into_entry(depth_of(p));
+                    if new_folder {
+                        added.extend(scan_root(p, e.depth, &exclude));
+                    }
+                    added.push(e);
+                }
+                _ => removed.push(p.clone()),
+            }
+        }
+        self.apply_changes(&removed, added)
+    }
+
+    /// Folders the index starts from: the configured roots, or for a loaded
+    /// index every parent folder that is not an entry itself.
+    pub fn top_folders(&self) -> Vec<PathBuf> {
+        let inner = self.inner.read().unwrap();
+        if !inner.roots.is_empty() {
+            return inner.roots.clone();
+        }
+        let tops: HashSet<&str> = inner
+            .entries
+            .iter()
+            .map(|e| e.parent.as_str())
+            .filter(|p| !p.is_empty() && !inner.by_path.contains_key(*p))
+            .collect();
+        tops.iter()
+            .filter(|t| !ancestors(t).any(|a| tops.contains(a)))
+            .map(|t| if t.ends_with(':') { PathBuf::from(format!("{t}\\")) } else { PathBuf::from(t) })
+            .collect()
+    }
+
+    /// Hand the directory trees to the journal watcher.
+    pub fn take_volumes(&self) -> Vec<DirTree> {
+        std::mem::take(&mut self.volumes.lock().unwrap())
+    }
+
+    /// Allow or forbid direct MFT access for the next build.
+    pub fn set_use_mft(&self, on: bool) {
+        self.inner.write().unwrap().use_mft = on;
     }
 
     pub fn clear(&self) {
@@ -357,105 +390,70 @@ impl FileIndex {
 
     // ---------------------------------------------------------- build
 
-    /// Full enumeration of every root. Parallel per root, sequential within a root.
+    /// Full enumeration of every root, one thread per root. NTFS volume roots
+    /// come straight from the MFT when we may open the volume; anything else,
+    /// or a volume that refuses, is walked.
     pub fn build(&self, roots: &[PathBuf], exclude: &[String]) -> Result<()> {
-        let start = SystemTime::now();
-        self.clear();
+        let start = Instant::now();
+        let use_mft = self.inner.read().unwrap().use_mft;
+        let exclude_lower = lower_excludes(exclude);
 
-        let exclude_lower: Vec<String> = exclude.iter().map(|e| e.to_lowercase()).collect();
-
-        // Each root gets a worker thread; results come back as batches.
-        let mut handles = Vec::new();
-        for root in roots.to_vec() {
-            let ex = exclude_lower.clone();
-            handles.push(std::thread::spawn(move || scan_root(&root, &ex)));
-        }
+        let handles: Vec<_> = roots
+            .iter()
+            .map(|r| normalize_root(r))
+            .map(|root| {
+                let ex = exclude_lower.clone();
+                std::thread::spawn(move || {
+                    if let Some(letter) = ntfs::volume_letter(&root).filter(|&l| use_mft && ntfs::is_ntfs(l)) {
+                        match scan_mft(letter, &ex) {
+                            Ok((entries, tree)) => return (entries, Some(tree)),
+                            Err(e) => eprintln!("MFT unavailable, walking folders instead: {e:#}"),
+                        }
+                    }
+                    (scan_root(&root, depth_of(&root), &ex), None)
+                })
+            })
+            .collect();
 
         let mut all: Vec<FileEntry> = Vec::new();
+        let mut trees = Vec::new();
+        let mut walked = false;
         for h in handles {
-            match h.join() {
-                Ok(v) => all.extend(v),
-                Err(_) => continue,
-            }
+            let (entries, tree) = h.join().map_err(|_| anyhow!("index thread panicked"))?;
+            all.extend(entries);
+            walked |= tree.is_none();
+            trees.extend(tree);
         }
 
-        // Sort by path so the by_path map and prefix search are stable.
-        all.sort_by(|a, b| a.path.cmp(&b.path));
+        // Sort by path so the by_path map and prefix search are stable;
+        // overlapping roots would otherwise index a file twice.
+        all.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        all.dedup_by(|a, b| a.path == b.path);
 
         {
             let mut inner = self.inner.write().unwrap();
             inner.roots = roots.to_vec();
             inner.exclude = exclude.to_vec();
-            for e in all {
-                let pos = inner.entries.len();
-                inner.by_path.insert(e.path.clone(), pos);
-                bump_dupe(&mut inner.dupe_counts, &e, 1);
-                inner.entries.push(e);
+            inner.by_path = HashMap::with_capacity(all.len());
+            inner.dupe_counts = HashMap::with_capacity(all.len());
+            for (i, e) in all.iter().enumerate() {
+                inner.by_path.insert(e.path.clone(), i);
+                bump_dupe(&mut inner.dupe_counts, e, 1);
             }
+            inner.entries = all;
             recompute_stats(&mut inner);
+            inner.stats.method = match (trees.is_empty(), walked) {
+                (false, false) => "MFT",
+                (false, true) => "MFT+walker",
+                _ => "walker",
+            }
+            .into();
             inner.stats.indexed_at = now_unix();
-            inner.stats.index_duration_ms = start.elapsed().unwrap_or_default().as_millis() as u64;
+            inner.stats.index_duration_ms = start.elapsed().as_millis() as u64;
         }
+        *self.volumes.lock().unwrap() = trees;
         self.version.fetch_add(1, Ordering::Release);
         Ok(())
-    }
-
-    /// Open the NTFS change journal for a volume and start feeding the index.
-    /// Returns the journal id, or an error when the volume is not NTFS / journal disabled.
-    pub fn start_usn(&self, root: &Path) -> Result<u64> {
-        let volume = format!("\\\\.\\{}", volume_name(root)?);
-        let state = UsnState::open(&volume)?;
-        let journal_id = state.journal_id;
-        let mut guard = self.usn.lock().unwrap();
-        *guard = Some(state);
-        Ok(journal_id)
-    }
-
-    /// Pull pending USN records and apply them. Call periodically.
-    pub fn poll_usn(&self) -> Result<u64> {
-        let mut total = 0u64;
-        loop {
-            let batch = {
-                let mut guard = self.usn.lock().unwrap();
-                let Some(state) = guard.as_mut() else {
-                    return Ok(total);
-                };
-                state.read_batch()?
-            };
-            if batch.is_empty() {
-                break;
-            }
-            total += batch.len() as u64;
-            self.apply_usn_batch(&batch);
-        }
-        let mut inner = self.inner.write().unwrap();
-        inner.stats.usn_records_read += total;
-        Ok(total)
-    }
-
-    fn apply_usn_batch(&self, batch: &[UsnRecord]) {
-        let mut removed = Vec::new();
-        let mut added = Vec::new();
-        for r in batch {
-            match r.flags & (USN_FILE_DELETED | USN_REASON_CLOSE) {
-                0 => {}
-                _ => removed.push(r.full_path.clone()),
-            }
-            if r.flags & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_RENAME_OLD_NAME) != 0
-                || r.flags & USN_REASON_FILE_CREATE != 0
-            {
-                // Re-stat to get authoritative metadata.
-                if let Ok(e) = stat_path(&r.full_path) {
-                    added.push(e);
-                }
-            }
-        }
-        self.apply_changes(&removed, added);
-    }
-
-    pub fn stop_usn(&self) {
-        let mut guard = self.usn.lock().unwrap();
-        *guard = None;
     }
 
     // ---------------------------------------------------------- persistence
@@ -556,8 +554,7 @@ impl FileIndex {
             total_size,
             indexed_at,
             index_duration_ms: duration,
-            usn_journal_id: 0,
-            usn_records_read: 0,
+            method: String::new(),
         };
 
         Ok(Self {
@@ -570,9 +567,10 @@ impl FileIndex {
                 sort_order: SortOrder::default(),
                 roots: Vec::new(),
                 exclude: Vec::new(),
+                use_mft: true,
             }),
             version: AtomicU64::new(1),
-            usn: Mutex::new(None),
+            volumes: Mutex::new(Vec::new()),
         })
     }
 
@@ -636,16 +634,75 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn filetime_to_unix(ft: windows::Win32::Foundation::FILETIME) -> u64 {
-    let v = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
-    v.saturating_sub(FILETIME_TO_UNIX_EPOCH) / 10_000_000
+    ticks_to_unix(((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64)
+}
+
+fn ticks_to_unix(ticks: u64) -> u64 {
+    ticks.saturating_sub(FILETIME_TO_UNIX_EPOCH) / 10_000_000
+}
+
+/// Backslashes only, no trailing separator: `f:/x/` -> `f:\x`, `C:\` -> `C:`.
+fn normalize_root(root: &Path) -> String {
+    let s = root.to_string_lossy().replace('/', "\\");
+    match ntfs::volume_letter(&s) {
+        Some(l) => format!("{l}:"),
+        None => s.trim_end_matches('\\').to_string(),
+    }
+}
+
+/// Lift the 260-character limit for absolute drive paths.
+fn verbatim(path: &str) -> String {
+    match path.as_bytes() {
+        [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => format!("\\\\?\\{path}"),
+        _ => path.to_string(),
+    }
+}
+
+/// Folders below a volume root count from 1, as in a volume scan.
+fn depth_of(path: &str) -> u32 {
+    path.matches('\\').count() as u32
+}
+
+/// Every parent folder of a path, nearest first.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.rmatch_indices('\\').map(|(i, _)| &path[..i])
+}
+
+fn lower_excludes(exclude: &[String]) -> Vec<String> {
+    exclude.iter().map(|e| e.replace('/', "\\").to_lowercase()).collect()
+}
+
+/// Contents of folders starting with an excluded prefix are not indexed.
+fn is_excluded(dir: &str, exclude_lower: &[String]) -> bool {
+    !exclude_lower.is_empty() && {
+        let lower = dir.to_lowercase();
+        exclude_lower.iter().any(|ex| lower.starts_with(ex.as_str()))
+    }
 }
 
 /// Enumerate one directory with the large-fetch flag Everything uses.
 fn enumerate_dir(dir: &str) -> Result<Vec<RawEntry>> {
-    let pattern = wide(&format!("{}\\*", dir.trim_end_matches('\\')));
     let mut out = Vec::new();
+    find_each(&verbatim(&format!("{dir}\\*")), |fd| {
+        let name = wide_to_string(&fd.cFileName);
+        if !name.is_empty() && name != "." && name != ".." {
+            out.push(RawEntry::new(format!("{dir}\\{name}"), fd));
+        }
+    })?;
+    Ok(out)
+}
+
+/// Current metadata of one path, None when it does not exist.
+fn find_path(path: &str) -> Option<RawEntry> {
+    let mut out = None;
+    find_each(&verbatim(path), |fd| out = Some(RawEntry::new(path.to_string(), fd))).ok()?;
+    out
+}
+
+fn find_each(pattern: &str, mut sink: impl FnMut(&WIN32_FIND_DATAW)) -> Result<()> {
+    let pattern = wide(pattern);
     unsafe {
-        let mut fd: WIN32_FIND_DATAW = std::mem::zeroed();
+        let mut fd = WIN32_FIND_DATAW::default();
         let h = FindFirstFileExW(
             PCWSTR(pattern.as_ptr()),
             FindExInfoStandard,
@@ -655,40 +712,19 @@ fn enumerate_dir(dir: &str) -> Result<Vec<RawEntry>> {
             FIND_FIRST_EX_LARGE_FETCH,
         )?;
         if h == INVALID_HANDLE_VALUE {
-            return Ok(out);
+            return Err(anyhow!("search handle is invalid"));
         }
         loop {
-            let name = wide_to_string(&fd.cFileName);
-            if !name.is_empty() && name != "." && name != ".." {
-                let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                let size = if is_dir {
-                    0
-                } else {
-                    ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64
-                };
-                let full = format!("{}\\{}", dir.trim_end_matches('\\'), name);
-                out.push(RawEntry {
-                    path: full,
-                    size,
-                    created: filetime_to_unix(fd.ftCreationTime),
-                    modified: filetime_to_unix(fd.ftLastWriteTime),
-                    accessed: filetime_to_unix(fd.ftLastAccessTime),
-                    attributes: fd.dwFileAttributes,
-                    is_dir,
-                });
-            }
-            let mut next: WIN32_FIND_DATAW = std::mem::zeroed();
-            if FindNextFileW(h, &mut next).is_err() {
+            sink(&fd);
+            if FindNextFileW(h, &mut fd).is_err() {
                 break;
             }
-            fd = next;
         }
-        let _ = CloseHandle(h);
+        let _ = FindClose(h);
     }
-    Ok(out)
+    Ok(())
 }
 
-#[derive(Clone)]
 struct RawEntry {
     path: String,
     size: u64,
@@ -696,10 +732,29 @@ struct RawEntry {
     modified: u64,
     accessed: u64,
     attributes: u32,
+    reparse_tag: u32,
     is_dir: bool,
 }
 
 impl RawEntry {
+    fn new(path: String, fd: &WIN32_FIND_DATAW) -> Self {
+        let is_dir = fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        Self {
+            path,
+            size: if is_dir { 0 } else { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 },
+            created: filetime_to_unix(fd.ftCreationTime),
+            modified: filetime_to_unix(fd.ftLastWriteTime),
+            accessed: filetime_to_unix(fd.ftLastAccessTime),
+            attributes: fd.dwFileAttributes,
+            reparse_tag: fd.dwReserved0,
+            is_dir,
+        }
+    }
+
+    fn is_junction(&self) -> bool {
+        ntfs::is_junction(self.attributes, self.reparse_tag)
+    }
+
     fn into_entry(self, depth: u32) -> FileEntry {
         let (name, extension) = split_name(&self.path);
         let parent = parent_of(&self.path);
@@ -724,284 +779,116 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..len])
 }
 
-/// Depth-first scan of one root, skipping excluded prefixes.
-fn scan_root(root: &Path, exclude: &[String]) -> Vec<FileEntry> {
+/// Depth-first scan below `root`, skipping excluded prefixes and junctions.
+fn scan_root(root: &str, depth: u32, exclude: &[String]) -> Vec<FileEntry> {
     let mut out = Vec::new();
-    let root_str = root.to_string_lossy().to_string();
-    let mut stack: Vec<(String, u32)> = vec![(root_str.clone(), 0)];
-
+    let mut stack: Vec<(String, u32)> = vec![(root.to_string(), depth)];
     while let Some((dir, depth)) = stack.pop() {
-        let lower = dir.to_lowercase();
-        if exclude.iter().any(|ex| lower.starts_with(ex.as_str())) {
+        if is_excluded(&dir, exclude) {
             continue;
         }
-        match enumerate_dir(&dir) {
-            Ok(entries) => {
-                for e in entries {
-                    let is_dir = e.is_dir;
-                    let entry = e.clone().into_entry(depth + 1);
-                    if is_dir {
-                        stack.push((entry.path.clone(), depth + 1));
-                    }
-                    out.push(entry);
-                }
+        let Ok(entries) = enumerate_dir(&dir) else { continue };
+        for e in entries {
+            if e.is_junction() {
+                continue;
             }
-            Err(_) => continue,
+            if e.is_dir {
+                stack.push((e.path.clone(), depth + 1));
+            }
+            out.push(e.into_entry(depth + 1));
         }
     }
     out
 }
 
-/// Re-stat a single path (used by the USN applier).
-pub fn stat_path(path: &str) -> Result<FileEntry> {
-    let (name, extension) = split_name(path);
-    let pattern = wide(path);
-    unsafe {
-        let mut fd: WIN32_FIND_DATAW = std::mem::zeroed();
-        let h = FindFirstFileExW(
-            PCWSTR(pattern.as_ptr()),
-            FindExInfoStandard,
-            &mut fd as *mut WIN32_FIND_DATAW as *mut core::ffi::c_void,
-            FindExSearchNameMatch,
-            None,
-            FIND_FIRST_EX_LARGE_FETCH,
-        )?;
-        if h == INVALID_HANDLE_VALUE {
-            return Err(anyhow!("{} not found", path));
+/// Index a whole NTFS volume from its MFT.
+fn scan_mft(letter: char, exclude: &[String]) -> Result<(Vec<FileEntry>, DirTree)> {
+    let vol = ntfs::Volume::open(letter)?;
+    // Journal position first: changes made during the scan are replayed later.
+    let mut tree = DirTree::new(letter, vol.journal()?);
+
+    let (records, mft) = vol.scan(true)?;
+    for r in records.iter().filter(|r| r.attributes & ntfs::FILE_ATTRIBUTE_DIRECTORY != 0) {
+        tree.insert(r);
+    }
+    // Resolving paths dominates here; each thread keeps its own folder cache.
+    let entries = std::thread::scope(|s| {
+        let workers: Vec<_> = records
+            .chunks(records.len() / 8 + 1)
+            .map(|part| s.spawn({
+                let (mft, tree) = (&mft, &tree);
+                move || assemble(part, mft, tree, exclude)
+            }))
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("assemble thread")).collect()
+    });
+    Ok((entries, tree))
+}
+
+/// Join names, tree and metadata into index entries.
+fn assemble(
+    records: &[ntfs::UsnRecord],
+    mft: &ntfs::MftData,
+    tree: &DirTree,
+    exclude: &[String],
+) -> Vec<FileEntry> {
+    // Other names of hard-linked files; enumeration reports one name per file.
+    let mut links: HashMap<u64, Vec<(u64, &str)>> = HashMap::new();
+    for (record, parent, name) in &mft.links {
+        links.entry(*record).or_default().push((*parent, name));
+    }
+
+    // parent record -> its path; None when outside the tree or excluded
+    let mut parents: HashMap<u64, Option<(String, u32)>> = HashMap::new();
+    let mut out = Vec::with_capacity(records.len() + mft.links.len());
+    for r in records {
+        if ntfs::is_metafile(r.frn) {
+            continue;
         }
-        let _ = CloseHandle(h);
-        let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-        Ok(FileEntry {
-            path: path.to_string(),
-            name,
-            extension,
-            size: if is_dir {
-                0
-            } else {
-                ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64
-            },
-            created: filetime_to_unix(fd.ftCreationTime),
-            modified: filetime_to_unix(fd.ftLastWriteTime),
-            accessed: filetime_to_unix(fd.ftLastAccessTime),
-            attributes: fd.dwFileAttributes,
-            is_file: !is_dir,
-            depth: path.split('\\').count() as u32,
-            parent: parent_of(path),
-        })
-    }
-}
-
-/// Resolve a path to its volume name, e.g. `C:` -> `C:`.
-fn volume_name(path: &Path) -> Result<String> {
-    use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
-    const MAX_PATH: u32 = 260;
-    let mut buf = [0u16; MAX_PATH as usize + 1];
-    let p = wide(&path.to_string_lossy());
-    unsafe {
-        GetVolumePathNameW(PCWSTR(p.as_ptr()), &mut buf)
-            .map_err(|e| anyhow!("GetVolumePathNameW: {}", e))?;
-    }
-    Ok(wide_to_string(&buf))
-}
-
-// ------------------------------------------------------------------ USN journal
-
-#[derive(Debug, Clone)]
-pub struct UsnRecord {
-    pub file_reference: u64,
-    pub parent_reference: u64,
-    pub usn: u64,
-    pub reason: u32,
-    pub flags: u32,
-    pub name: String,
-    pub full_path: String,
-}
-
-const USN_REASON_DATA_OVERWRITE: u32 = 0x0000_0001;
-const USN_REASON_DATA_EXTEND: u32 = 0x0000_0002;
-const USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
-const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
-const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_0400;
-const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_0800;
-const USN_REASON_METADATA_CHANGE: u32 = 0x0000_2000;
-const USN_REASON_CLOSE: u32 = 0x8000_0000;
-const USN_FILE_DELETED: u32 = USN_REASON_FILE_DELETE;
-
-#[repr(C)]
-#[derive(Default)]
-struct UsnJournal {
-    journal_id: u64,
-    first_usn: u64,
-    last_usn: u64,
-    max_usn: u64,
-    read_fd: u32,
-    write_fd: u32,
-    allocation_delta: u32,
-    chunk_id: u32,
-    state: u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ReadUsnJournal {
-    reason_mask: u32,
-    return_only_on_close: u32,
-    max_byte_count: u32,
-    time_delta: u64,
-    usn_source: u64,
-    start_usn: u64,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct UsnRecordRaw {
-    record_length: u32,
-    usn: u64,
-    reason: u32,
-    reserved: u32,
-    file_reference: u64,
-    parent_reference: u64,
-    length: u32,
-    name_offset: u32,
-    tags_offset: u32,
-    // followed by name (UTF-16) and tags
-}
-
-pub struct UsnState {
-    handle: HANDLE,
-    pub journal_id: u64,
-    next_usn: u64,
-}
-
-// HANDLE is a raw pointer; the journal handle is only touched under the usn Mutex.
-unsafe impl Send for UsnState {}
-
-impl UsnState {
-    fn open(volume: &str) -> Result<Self> {
-        unsafe {
-            let v = wide(volume);
-            let h = windows::Win32::Storage::FileSystem::CreateFileW(
-                PCWSTR(v.as_ptr()),
-                0xC000_0000, // GENERIC_READ | GENERIC_WRITE
-                FILE_SHARE_MODE(0),
-                None,
-                windows::Win32::Storage::FileSystem::OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                None,
-            )?;
-            if h == INVALID_HANDLE_VALUE {
-                return Err(anyhow!("cannot open volume {}", volume));
-            }
-
-            // Query the journal.
-            let mut j: UsnJournal = std::mem::zeroed();
-            let mut returned = 0u32;
-            DeviceIoControl(
-                h,
-                USN_QUERY_JOURNAL,
-                None,
-                0,
-                Some(&mut j as *mut UsnJournal as *mut _),
-                std::mem::size_of::<UsnJournal>() as u32,
-                Some(&mut returned),
-                None,
-            )?;
-            if j.journal_id == 0 {
-                let _ = CloseHandle(h);
-                return Err(anyhow!("no USN journal on {}", volume));
-            }
-
-            Ok(Self {
-                handle: h,
-                journal_id: j.journal_id,
-                next_usn: j.last_usn,
-            })
+        let known = mft.get(r.frn);
+        if ntfs::is_junction(r.attributes, known.map_or(0, |m| m.reparse_tag)) {
+            continue;
+        }
+        let is_dir = r.attributes & ntfs::FILE_ATTRIBUTE_DIRECTORY != 0;
+        let (record, parent) = (r.frn & ntfs::FRN_MASK, r.parent_frn & ntfs::FRN_MASK);
+        let others = links.get(&record).into_iter().flatten().copied();
+        let others = others.filter(|&(p, n)| (p, n) != (parent, r.name.as_str()));
+        for (parent, name) in std::iter::once((parent, r.name.as_str())).chain(others) {
+            let Some((dir, depth)) = parents.entry(parent).or_insert_with(|| {
+                let path = tree.path(parent)?;
+                let hidden = is_excluded(&path, exclude) || ancestors(&path).any(|a| is_excluded(a, exclude));
+                let depth = depth_of(&path);
+                (!hidden).then_some((path, depth))
+            }) else {
+                continue;
+            };
+            let path = format!("{dir}\\{name}");
+            let mut e = match known {
+                Some(m) => FileEntry {
+                    extension: split_name(name).1,
+                    name: name.to_string(),
+                    path,
+                    parent: dir.clone(),
+                    size: if is_dir { 0 } else { m.size },
+                    created: ticks_to_unix(m.created),
+                    modified: ticks_to_unix(m.modified),
+                    accessed: ticks_to_unix(m.accessed),
+                    attributes: 0,
+                    is_file: !is_dir,
+                    depth: 0,
+                },
+                // Created or replaced between the two passes.
+                None => match find_path(&path) {
+                    Some(raw) => raw.into_entry(0),
+                    None => continue,
+                },
+            };
+            e.attributes = r.attributes;
+            e.depth = *depth + 1;
+            out.push(e);
         }
     }
-
-    fn read_batch(&mut self) -> Result<Vec<UsnRecord>> {
-        const BUF_SIZE: usize = 64 * 1024;
-        unsafe {
-            let mut req = ReadUsnJournal::default();
-            req.reason_mask = 0xFFFF_FFFF;
-            req.return_only_on_close = 0;
-            req.max_byte_count = BUF_SIZE as u32;
-            req.usn_source = self.journal_id;
-            req.start_usn = self.next_usn;
-
-            let mut buf = vec![0u8; BUF_SIZE];
-            let mut returned = 0u32;
-            DeviceIoControl(
-                self.handle,
-                USN_READ_JOURNAL,
-                Some(&req as *const ReadUsnJournal as *const _),
-                std::mem::size_of::<ReadUsnJournal>() as u32,
-                Some(buf.as_mut_ptr() as *mut _),
-                BUF_SIZE as u32,
-                Some(&mut returned),
-                None,
-            )?;
-            if returned == 0 {
-                return Ok(Vec::new());
-            }
-
-            let mut out = Vec::new();
-            let mut off = 0usize;
-            while off + std::mem::size_of::<UsnRecordRaw>() <= returned as usize {
-                let rec = &buf[off..off + std::mem::size_of::<UsnRecordRaw>()];
-                let rlen = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
-                if rlen < std::mem::size_of::<UsnRecordRaw>() {
-                    break;
-                }
-                let usn = read_u64_le(rec, 8);
-                let reason = read_u32_le(rec, 16);
-                let file_ref = read_u64_le(rec, 24);
-                let parent_ref = read_u64_le(rec, 32);
-                let name_len = read_u32_le(rec, 44) as usize;
-                let name_off = std::mem::size_of::<UsnRecordRaw>();
-                let name_bytes = &buf[off + name_off..off + name_off + name_len];
-                let name = String::from_utf16_lossy(&utf16_slice(name_bytes));
-
-                out.push(UsnRecord {
-                    file_reference: file_ref,
-                    parent_reference: parent_ref,
-                    usn,
-                    reason,
-                    flags: reason,
-                    name: name.clone(),
-                    full_path: name,
-                });
-                self.next_usn = usn.saturating_add(1);
-                off += rlen;
-            }
-            Ok(out)
-        }
-    }
-}
-
-fn utf16_slice(bytes: &[u8]) -> Vec<u16> {
-    bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect()
-}
-
-fn read_u64_le(b: &[u8], off: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[off..off + 8]);
-    u64::from_le_bytes(a)
-}
-
-fn read_u32_le(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-impl Drop for UsnState {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.handle);
-        }
-    }
+    out
 }
 
 // ------------------------------------------------------------------ index internals
@@ -1020,10 +907,45 @@ fn bump_dupe(counts: &mut HashMap<(String, u64), u32>, e: &FileEntry, delta: i32
     }
 }
 
-fn rebuild_positions(inner: &mut IndexInner) {
-    inner.by_path.clear();
-    for (i, e) in inner.entries.iter().enumerate() {
-        inner.by_path.insert(e.path.clone(), i);
+impl IndexInner {
+    /// Insert or replace. Returns true when something changed.
+    fn put(&mut self, e: FileEntry) -> bool {
+        match self.by_path.get(&e.path) {
+            Some(&i) if self.entries[i] == e => return false,
+            Some(&i) => {
+                let old = std::mem::replace(&mut self.entries[i], e.clone());
+                self.count(&old, -1);
+            }
+            None => {
+                self.by_path.insert(e.path.clone(), self.entries.len());
+                self.entries.push(e.clone());
+            }
+        }
+        self.count(&e, 1);
+        true
+    }
+
+    /// Remove one path in constant time (the last entry fills the hole).
+    fn take(&mut self, path: &str) -> Option<FileEntry> {
+        let i = self.by_path.remove(path)?;
+        let e = self.entries.swap_remove(i);
+        if let Some(moved) = self.entries.get(i) {
+            *self.by_path.get_mut(&moved.path).expect("indexed path") = i;
+        }
+        self.count(&e, -1);
+        Some(e)
+    }
+
+    fn count(&mut self, e: &FileEntry, delta: i32) {
+        bump_dupe(&mut self.dupe_counts, e, delta);
+        let d = delta as i64;
+        let s = &mut self.stats;
+        if e.is_file {
+            s.total_files = s.total_files.wrapping_add_signed(d);
+            s.total_size = s.total_size.wrapping_add_signed(d * e.size as i64);
+        } else {
+            s.total_folders = s.total_folders.wrapping_add_signed(d);
+        }
     }
 }
 
@@ -1200,5 +1122,103 @@ mod tests {
             dwHighDateTime: (ft_value >> 32) as u32,
         };
         assert_eq!(filetime_to_unix(ft), unix);
+    }
+
+    #[test]
+    fn removing_a_folder_removes_its_contents_only() {
+        let idx = FileIndex::new();
+        for (p, f, n) in [("F:\\d", false, 0), ("F:\\d\\a.txt", true, 3), ("F:\\d\\s\\b.txt", true, 4), ("F:\\d2\\c.txt", true, 5)] {
+            idx.upsert(entry(p, f, n));
+        }
+        assert_eq!((idx.stats().total_files, idx.stats().total_folders, idx.stats().total_size), (3, 1, 12));
+        assert!(idx.apply_changes(&["F:\\d".into()], vec![]));
+        assert_eq!(idx.len(), 1);
+        assert_eq!((idx.stats().total_files, idx.stats().total_folders, idx.stats().total_size), (1, 0, 5));
+        assert_eq!(idx.get("F:\\d2\\c.txt").unwrap().size, 5);
+    }
+
+    fn usn(frn: u64, parent: u64, attributes: u32, name: &str) -> ntfs::UsnRecord {
+        ntfs::decode_usn_record_v2(&ntfs::tests::usn_v2(frn, parent, 0, attributes, name)).unwrap()
+    }
+
+    #[test]
+    fn assemble_joins_names_tree_metadata_and_links() {
+        const SEQ: u64 = 1 << 48;
+        let records = [
+            usn(SEQ | 5, SEQ | 5, 0x10, "."),
+            usn(SEQ | 20, SEQ | 5, 0x10, "docs"),
+            usn(SEQ | 21, SEQ | 20, 0x20, "a.TXT"),
+            usn(SEQ | 22, SEQ | 5, 0x410, "junction"),
+            usn(SEQ | 23, SEQ | 5, 0x410, "OneDrive"),
+            usn(SEQ | 24, SEQ | 5, 0x10, "skip"),
+            usn(SEQ | 25, SEQ | 24, 0x20, "hidden.txt"),
+            usn(SEQ | 26, SEQ | 99, 0x20, "orphan.txt"),
+            usn(SEQ, SEQ | 5, 0x06, "$MFT"),
+        ];
+        let mut tree = DirTree::new('F', ntfs::JournalInfo { id: 1, next_usn: 0 });
+        let mut mft = ntfs::MftData::default();
+        mft.meta.resize(30, ntfs::Meta { in_use: true, sequence: 1, ..Default::default() });
+        mft.meta[21].size = 42;
+        mft.meta[21].modified = FILETIME_TO_UNIX_EPOCH + 7 * 10_000_000;
+        mft.meta[22].reparse_tag = 0xA000_0003;
+        mft.meta[23].reparse_tag = 0x9000_001A;
+        mft.links = vec![(21, 20, "a.TXT".into()), (21, 5, "link.txt".into())];
+        for r in records.iter().filter(|r| r.attributes & 0x10 != 0) {
+            tree.insert(r);
+        }
+
+        let mut got = assemble(&records, &mft, &tree, &["f:\\skip".to_string()]);
+        got.sort_by(|a, b| a.path.cmp(&b.path));
+        let paths: Vec<_> = got.iter().map(|e| (e.path.as_str(), e.is_file, e.depth)).collect();
+        assert_eq!(
+            paths,
+            [
+                ("F:\\OneDrive", false, 1),
+                ("F:\\docs", false, 1),
+                ("F:\\docs\\a.TXT", true, 2),
+                ("F:\\link.txt", true, 1),
+                ("F:\\skip", false, 1),
+            ]
+        );
+        let f = &got[2];
+        assert_eq!((f.size, f.modified, f.attributes), (42, 7, 0x20));
+        assert_eq!((f.extension.as_str(), f.parent.as_str()), ("txt", "F:\\docs"));
+    }
+
+    #[test]
+    fn top_folders_of_a_loaded_index() {
+        let idx = FileIndex::new();
+        for p in ["F:\\x\\y\\a", "F:\\x\\y\\a\\b.txt", "G:\\c.txt"] {
+            idx.upsert(entry(p, p.ends_with("txt"), 0));
+        }
+        let mut tops = idx.top_folders();
+        tops.sort();
+        assert_eq!(tops, [PathBuf::from("F:\\x\\y"), PathBuf::from("G:\\")]);
+    }
+
+    #[test]
+    fn roots_and_ancestors_normalise() {
+        assert_eq!(normalize_root(Path::new("f:/")), "F:");
+        assert_eq!(normalize_root(Path::new("F:/a/b/")), "F:\\a\\b");
+        assert_eq!(ancestors("F:\\a\\b").collect::<Vec<_>>(), ["F:\\a", "F:"]);
+        assert_eq!(verbatim("F:\\a"), "\\\\?\\F:\\a");
+        assert_eq!(verbatim("rel\\a"), "rel\\a");
+    }
+
+    #[test]
+    fn batch_follows_the_file_system() {
+        let dir = std::env::temp_dir().join(format!("evrs-batch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub\\x.txt"), b"12345").unwrap();
+        let p = |s: &str| dir.join(s).to_string_lossy().to_string();
+        let idx = FileIndex::new();
+        idx.upsert(entry(&p("gone.txt"), true, 1));
+
+        let batch = ChangeBatch { added: vec![p("sub"), p("gone.txt")], ..Default::default() };
+        assert!(idx.apply_batch(&batch));
+        assert!(idx.get(&p("gone.txt")).is_none(), "vanished path must be dropped");
+        assert_eq!(idx.get(&p("sub\\x.txt")).expect("contents of a new folder").size, 5);
+        assert!(!idx.apply_batch(&batch), "nothing changed the second time");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -778,13 +778,13 @@ fn eval_term(
             return match_values(&f.extension, target, &t.mods, ctx, MatchMode::Whole);
         }
         Some("name") => {
-            return match_values(&f.name, &t.text, &t.mods, ctx, default_mode(&t.mods));
+            return match_values(&f.name, &t.text, &t.mods, ctx, default_mode(&t.mods, ctx));
         }
         Some("path") => {
-            return match_values(&f.path, &t.text, &t.mods, ctx, default_mode(&t.mods));
+            return match_values(&f.path, &t.text, &t.mods, ctx, default_mode(&t.mods, ctx));
         }
         Some("parent") => {
-            return match_values(&f.parent, &t.text, &t.mods, ctx, default_mode(&t.mods));
+            return match_values(&f.parent, &t.text, &t.mods, ctx, default_mode(&t.mods, ctx));
         }
         Some("attributes") => return eval_attributes(&t.text, f.attributes),
         // parse_term stores normalized (hyphen-stripped) function names.
@@ -800,7 +800,7 @@ fn eval_term(
     // Literal text: name by default, full path when `path:` or the default says so.
     let match_path = t.mods.match_path.unwrap_or(ctx.match_path_default);
     let hay = if match_path { &f.path } else { &f.name };
-    match_values(hay, &t.text, &t.mods, ctx, default_mode(&t.mods))
+    match_values(hay, &t.text, &t.mods, ctx, default_mode(&t.mods, ctx))
 }
 
 fn empty_value_or(f: &FileEntry) -> bool {
@@ -811,7 +811,7 @@ fn empty_value_or(f: &FileEntry) -> bool {
     }
 }
 
-fn default_mode(m: &TermMods) -> MatchMode {
+fn default_mode(m: &TermMods, ctx: &SearchContext) -> MatchMode {
     if m.whole.unwrap_or(false) {
         MatchMode::Whole
     } else if m.whole_words.unwrap_or(false) {
@@ -824,6 +824,8 @@ fn default_mode(m: &TermMods) -> MatchMode {
         MatchMode::StartWith
     } else if m.end_with.unwrap_or(false) {
         MatchMode::EndWith
+    } else if ctx.whole_words_default && m.whole_words.is_none() {
+        MatchMode::WholeWord
     } else {
         MatchMode::Substring
     }
@@ -860,11 +862,15 @@ fn match_values(
     if use_regex && !mods.plain_tail {
         let pat = if case_sensitive { needle } else { &needle.to_lowercase() };
         let subject = if case_sensitive { hay } else { &hay.to_lowercase() };
-        return Regex::new(pat).map(|r| r.is_match(subject)).unwrap_or(false);
+        return regex_match(pat, subject);
     }
 
     if has_wild && !mods.plain_tail {
-        return wildcard_match(hay, needle);
+        return if case_sensitive {
+            wildcard_match(hay, needle)
+        } else {
+            wildcard_match(&hay.to_lowercase(), &needle.to_lowercase())
+        };
     }
 
     let h = normalize_text(hay, mods);
@@ -880,6 +886,20 @@ fn match_values(
         MatchMode::EndWith => h.ends_with(&n),
         MatchMode::WholeWord => whole_word_contains(&h, &n),
     }
+}
+
+/// Compiling is far slower than matching, and one search tests every entry.
+fn regex_match(pattern: &str, subject: &str) -> bool {
+    thread_local! {
+        static LAST: std::cell::RefCell<(String, Option<Regex>)> = const { std::cell::RefCell::new((String::new(), None)) };
+    }
+    LAST.with_borrow_mut(|(text, re)| {
+        if re.is_none() || text != pattern {
+            *re = Regex::new(pattern).ok();
+            *text = pattern.to_string();
+        }
+        re.as_ref().is_some_and(|r| r.is_match(subject))
+    })
 }
 
 fn normalize_text(s: &str, mods: &TermMods) -> String {
@@ -922,7 +942,7 @@ fn whole_word_contains(hay: &str, needle: &str) -> bool {
     let h: Vec<char> = hay.chars().collect();
     let n: Vec<char> = needle.chars().collect();
     if n.is_empty() || n.len() > h.len() {
-        return !n.is_empty();
+        return n.is_empty();
     }
     'outer: for start in 0..=(h.len() - n.len()) {
         let before_ok = start == 0 || !h[start - 1].is_alphanumeric();
@@ -1911,5 +1931,22 @@ mod tests {
         assert_eq!(run("size:1kb..2kb", &[f.clone()]), 0);
         let g = fe("g.bin", "C:\\g.bin", "bin", 1500, true);
         assert_eq!(run("size:1kb..2kb", &[g.clone()]), 1);
+    }
+
+    #[test]
+    fn wildcards_follow_the_case_option() {
+        let files = [fe("Read.TXT", "F:\\Read.TXT", "txt", 1, true)];
+        assert_eq!(run("*.txt", &files), 1);
+        let ctx = SearchContext { case_default: true, ..Default::default() };
+        assert_eq!(search("*.txt", &files, &ctx, 10).unwrap().len(), 0);
+        assert_eq!(search("*.TXT", &files, &ctx, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn whole_word_default_skips_short_names() {
+        let files = [fe("ab", "F:\\ab", "", 1, true), fe("long name", "F:\\long name", "", 1, true)];
+        let ctx = SearchContext { whole_words_default: true, ..Default::default() };
+        assert_eq!(search("name", &files, &ctx, 10).unwrap(), [1]);
+        assert!(search("nam", &files, &ctx, 10).unwrap().is_empty());
     }
 }

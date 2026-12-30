@@ -3,6 +3,7 @@
 
 use crate::index::FileIndex;
 use crate::query::{SearchContext, search};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush, SYS_COLOR_INDEX, UpdateWindow};
@@ -19,6 +20,29 @@ static GLOBAL_INDEX: OnceLock<Arc<FileIndex>> = OnceLock::new();
 
 pub fn set_global_index(idx: Arc<FileIndex>) {
     let _ = GLOBAL_INDEX.set(idx);
+}
+
+/// The main window, for requests arriving from other threads. 0 = none.
+static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Bring the window up; lparam is an optional boxed search text.
+const WM_SHOW_REQUEST: u32 = WM_APP + 1;
+
+/// Bring the window to the front, optionally with a new search. False when
+/// this process has no window.
+pub fn show(search: Option<&str>) -> bool {
+    let hwnd = MAIN_WINDOW.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return false;
+    }
+    let text = search.map_or(std::ptr::null_mut(), |s| Box::into_raw(Box::new(wide(s))));
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    unsafe {
+        let sent = PostMessageW(Some(hwnd), WM_SHOW_REQUEST, WPARAM(0), LPARAM(text as isize)).is_ok();
+        if !sent && !text.is_null() {
+            drop(Box::from_raw(text));
+        }
+        sent
+    }
 }
 
 const IDC_SEARCH: i32 = 1001;
@@ -42,10 +66,13 @@ const COL_ATTRS: i32 = 7;
 
 pub struct GuiApp {
     results: Mutex<Vec<usize>>,
+    /// Outer window size, updated while not minimised or maximised.
+    size: Mutex<(i32, i32)>,
 }
 
 impl GuiApp {
-    pub fn run(index: Arc<FileIndex>) -> anyhow::Result<()> {
+    /// Run until the window closes; returns its last normal size.
+    pub fn run(index: Arc<FileIndex>, size: (i32, i32), search: Option<&str>) -> anyhow::Result<(i32, i32)> {
         set_global_index(index);
 
         unsafe {
@@ -80,8 +107,8 @@ impl GuiApp {
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                900,
-                500,
+                size.0,
+                size.1,
                 None,
                 None,
                 Some(hinst),
@@ -90,8 +117,10 @@ impl GuiApp {
 
             let app = Box::new(GuiApp {
                 results: Mutex::new(Vec::new()),
+                size: Mutex::new(size),
             });
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
+            let app = Box::into_raw(app);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
 
             // Menu bar: File / Edit / Search / Tools / Help
             let menu = build_menu()?;
@@ -155,14 +184,19 @@ impl GuiApp {
 
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
+            MAIN_WINDOW.store(hwnd.0 as isize, Ordering::Release);
+            if search.is_some() {
+                show(search);
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            let size = *(*app).size.lock().unwrap();
+            Ok(size)
         }
-        Ok(())
     }
 }
 
@@ -231,6 +265,7 @@ fn setup_columns(list: HWND) -> Result<(), windows::core::Error> {
     Ok(())
 }
 
+#[allow(unsafe_op_in_unsafe_fn)]
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
@@ -309,7 +344,30 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             );
             return LRESULT(0);
         }
+        WM_SHOW_REQUEST => {
+            if lp.0 != 0 {
+                let text = Box::from_raw(lp.0 as *mut Vec<u16>);
+                if let Ok(edit) = GetDlgItem(Some(hwnd), IDC_SEARCH) {
+                    // Sends EN_CHANGE, which runs the search.
+                    let _ = SetWindowTextW(edit, windows::core::PCWSTR(text.as_ptr()));
+                }
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const GuiApp;
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if wp.0 as u32 == SIZE_RESTORED && !app.is_null() && GetWindowRect(hwnd, &mut r).is_ok() {
+                *(*app).size.lock().unwrap() = (r.right - r.left, r.bottom - r.top);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_DESTROY => {
+            MAIN_WINDOW.store(0, Ordering::Release);
             PostQuitMessage(0);
             return LRESULT(0);
         }
