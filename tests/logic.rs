@@ -1,5 +1,6 @@
-//! Integration contract tests: CLI help/version + a real console search against
-//! the live index (elevated host: full MFT path; otherwise the walker path).
+//! Integration contract tests for the current subcommand CLI
+//! (index / search / gui / watch / stats). Adapted 2026-12-30 from the
+//! v1.0.0 es-style flag contract (-q/-n/--stats) to the clap subcommands.
 
 use std::process::Command;
 
@@ -12,8 +13,8 @@ fn help_and_version_work() {
     let out = Command::new(exe()).arg("--help").output().expect("spawn");
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("-q"), "help must document -q");
-    assert!(s.contains("ext:") && s.contains("dm:") && s.contains("regex:"));
+    // Subcommand CLI: help must document the commands.
+    assert!(s.contains("search") && s.contains("index") && s.contains("stats"), "help must document subcommands: {s}");
 
     let out = Command::new(exe())
         .arg("--version")
@@ -25,45 +26,39 @@ fn help_and_version_work() {
 }
 
 #[test]
-fn stats_lists_volumes() {
-    // retry — the host can transiently refuse process spawns under load
-    for _ in 0..3 {
-        if let Ok(out) = Command::new(exe()).arg("--stats").output() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            assert!(s.contains("DRIVE"), "stats table header missing");
-            assert!(
-                s.contains("NTFS") || s.contains("fixed"),
-                "no volumes listed"
-            );
-            return;
-        }
-    }
-    panic!("could not spawn everything-rs --stats");
+fn stats_reports_index_statistics() {
+    // Build a tiny index over the project dir and print stats.
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let out = Command::new(exe())
+        .args(["stats", manifest])
+        .output()
+        .expect("spawn");
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("Index Statistics"), "stats header missing: {s}");
+    assert!(s.contains("Total files:"), "stats body missing: {s}");
 }
 
 #[test]
-fn console_search_finds_windows_files() {
-    // "notepad.exe" exists on every Windows install; query runs against the
-    // cache (built on this machine) or falls back to a full build.
-    let mut last: Option<std::process::Output> = None;
-    for _ in 0..2 {
-        if let Ok(o) = Command::new(exe())
-            .args(["-q", "notepad.exe", "-n", "3"])
-            .output()
-        {
-            last = Some(o);
-            break;
-        }
-    }
-    let out = last.expect("spawn");
+fn search_finds_indexed_files() {
+    // Build an index of the project dir into a temp file, then search it.
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let idx = std::env::temp_dir().join("everything-rs-logic-test.evi");
+    let build = Command::new(exe())
+        .args(["index", manifest, "-o"])
+        .arg(&idx)
+        .output()
+        .expect("spawn index");
+    assert!(build.status.success(), "index build failed");
+
+    let out = Command::new(exe())
+        .args(["search", "ext:rs", "--from-index"])
+        .arg(&idx)
+        .output()
+        .expect("spawn search");
+    assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
-    let code = out.status.code().unwrap_or(1);
-    if s.contains("notepad.exe") {
-        assert!(code == 0 || code == 2, "exit code {code}");
-        assert!(s.contains(":\\"), "results must contain absolute paths");
-    } else {
-        // no cache yet and/or not elevated (walker too slow in CI): the
-        // contract still holds — exit 2 = "no matches", never a crash.
-        assert!(code == 2, "expected exit 2 for no results, got {code}");
-    }
+    assert!(s.contains("query.rs") || s.contains("main.rs"), "expected .rs results: {s}");
+
+    let _ = std::fs::remove_file(&idx);
 }

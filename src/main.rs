@@ -52,7 +52,7 @@ enum Commands {
         from_index: Option<PathBuf>,
 
         /// Output format (text, json)
-        #[arg(short, long, default_value = "text")]
+        #[arg(long, default_value = "text")]
         format: String,
     },
 

@@ -44,6 +44,14 @@ CLI subcommands (clap, `src/main.rs`): `index <roots> [-e exclude] [-o out]`,
 | `src/gui.rs` | ~537 | Win32 GUI via windows-rs 0.101: search edit, ListView (Name/Path/Size/Ext/Modified), clipboard `CF_UNICODETEXT`, `ShellExecuteW` open, status bar. |
 | `src/watcher.rs` | ~75 | `FileWatcher` over `ReadDirectoryChangesW`, emits `ChangeBatch { added, removed }`. |
 | `src/main.rs` | ~223 | CLI wiring; gui spawns watcher thread then `gui::GuiApp::run(index)`. |
+| `tests/logic.rs` | ~60 | Integration contract tests (help/version, stats, index+search roundtrip) against the subcommand CLI. Adapted 2026-12-30 from the old es-style `-q/-n` contract. |
+
+**Legacy v1.0.0 modules — retained, NOT compiled** (not declared in `main.rs`;
+cargo ignores them). Reference code for the MFT/USN/IPC work in §8:
+`src/mft.rs` (MFT scan + `FSCTL_ENUM_USN_DATA` / `FSCTL_READ_USN_JOURNAL` IO),
+`src/store.rs` (entry store + cache I/O), `src/engine.rs` (USN delta logic),
+`src/ipc.rs` (named-pipe es.exe protocol), `src/meta.rs` (lazy metadata),
+`src/walk.rs`, `src/util.rs`. REA import dumps: `docs/rea-evidence/`.
 
 windows-rs 0.101 API shapes that already compile (do not "fix" these):
 `SendMessageW(hwnd, msg: u32, wparam: Option<WPARAM>, lparam: Option<LPARAM>)`,
@@ -144,7 +152,12 @@ without colon is literal text.
 
 ---
 
-## 5. Test map (32 tests, all green as of 2026-12-30)
+## 5. Test map (32 unit + 3 integration, all green as of 2026-12-30)
+
+Integration (`tests/logic.rs`, 3): `help_and_version_work` (help documents
+subcommands; version starts with "everything-rs 1."),
+`stats_reports_index_statistics` (builds tiny index over CARGO_MANIFEST_DIR),
+`search_finds_indexed_files` (index → temp .evi → `search ext:rs` → .rs hits).
 
 `index::tests` (7): filetime_conversion_matches_known_value,
 parent_of_strips_last_component, split_name_extracts_extension,
@@ -186,6 +199,13 @@ code happens to do.
    tests keyed wrong. Helper now sets `e.size = size`.
 7. **nofile:/nofolder: semantics**: negation flags `not_file`/`not_folder`,
    checked at top of eval_term; `file:`/`folder:` clear the opposite flag.
+8. **clap short-option collision** (2026-12-30): `search` had `-f` on both
+   `--from-index` and `--format` → debug builds panic in clap
+   debug_asserts ("Short option names must be unique"); release builds
+   silently misbehave. `--format` is now long-only. Rule: every short flag
+   unique per subcommand.
+9. **Version**: Cargo.toml bumped 0.1.0 → **1.0.0** (matches repo tag v1.0.0
+   and the integration test contract).
 
 ---
 
@@ -208,7 +228,10 @@ code happens to do.
 1. **MFT/USN direct indexing** — real Everything reads the NTFS MFT + replays
    the USN journal for whole-drive indexing in seconds. Current walker is
    fine for small roots but minutes on full C:\. This is the biggest fidelity
-   gap. Entry points: `FileIndex::build` (walker) and `watcher.rs`.
+   gap. **Reference code already in repo (not compiled):** `src/mft.rs`
+   (FSCTL_ENUM_USN_DATA scan, 28-byte MFT_ENUM_DATA_V0, EOF=38),
+   `src/store.rs`, `src/engine.rs` (USN delta), `src/ipc.rs` (named pipe).
+   Entry points to wire: `FileIndex::build` (walker) and `watcher.rs`.
 2. **Content indexing** — `content:` function parses but no file-content scan;
    needs a background scanner + per-file content cache in the DB.
 3. **HTTP server (port 3030)** — JSON API like voidtools' (`?search=...&json=1`).
