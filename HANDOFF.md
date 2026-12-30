@@ -13,7 +13,7 @@ the mingw64 dir — builds fail without it on PATH:
 
 ```bash
 export PATH="/f/backup/rust/native/mingw64/bin:$PATH"
-cargo test            # 74 unit + 4 integration, must stay 0 failed
+cargo test            # 75 unit + 4 integration, must stay 0 failed
 cargo build --release # -> target/release/everything-rs.exe
 ```
 
@@ -163,7 +163,7 @@ without colon is literal text.
 
 ---
 
-## 5. Test map (74 unit + 4 integration, all green as of 2026-12-31)
+## 5. Test map (75 unit + 4 integration, all green as of 2026-12-31)
 
 Each module carries its own tests; byte layouts are asserted offset by offset
 in `ntfs::tests`, frames in `etp::tests`. Nothing in the suite needs elevation.

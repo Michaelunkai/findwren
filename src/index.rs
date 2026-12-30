@@ -321,11 +321,10 @@ impl FileIndex {
     /// reported as added that no longer exist are removed.
     pub fn apply_batch(&self, batch: &ChangeBatch) -> bool {
         if batch.rescan {
-            let (roots, exclude) = {
-                let inner = self.inner.read().unwrap();
-                (inner.roots.clone(), inner.exclude.clone())
-            };
-            return self.build(&roots, &exclude).is_ok();
+            // Not the configured roots: an index loaded from disk has none.
+            let roots = self.top_folders();
+            let exclude = self.inner.read().unwrap().exclude.clone();
+            return !roots.is_empty() && self.build(&roots, &exclude).is_ok();
         }
         let exclude = lower_excludes(&self.inner.read().unwrap().exclude);
         let mut removed = batch.removed.clone();
@@ -1219,6 +1218,21 @@ mod tests {
         assert!(idx.get(&p("gone.txt")).is_none(), "vanished path must be dropped");
         assert_eq!(idx.get(&p("sub\\x.txt")).expect("contents of a new folder").size, 5);
         assert!(!idx.apply_batch(&batch), "nothing changed the second time");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rescan_of_a_loaded_index_keeps_its_folder() {
+        let dir = std::env::temp_dir().join(format!("evrs-rescan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"1").unwrap();
+        std::fs::write(dir.join("b.txt"), b"2").unwrap();
+        let path = dir.join("a.txt").to_string_lossy().to_string();
+        let idx = FileIndex::new(); // no roots, as after load()
+        idx.upsert(entry(&path, true, 1));
+        assert!(idx.apply_batch(&ChangeBatch { rescan: true, ..Default::default() }));
+        assert_eq!(idx.len(), 2);
+        assert!(!FileIndex::new().apply_batch(&ChangeBatch { rescan: true, ..Default::default() }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

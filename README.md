@@ -57,7 +57,7 @@ everything-rs stats [roots]                               index statistics
 ```bash
 # Rust GNU toolchain — dlltool must be on PATH:
 export PATH="/f/backup/rust/native/mingw64/bin:$PATH"
-cargo test            # 74 unit + 4 integration tests
+cargo test            # 75 unit + 4 integration tests
 cargo build --release # -> target/release/everything-rs.exe
 ```
 
