@@ -1,11 +1,11 @@
 //! Native Win32 GUI mirroring Everything's main window:
 //! menu bar, search edit, SysListView32 results, status bar, context menu.
 
-use crate::index::FileIndex;
-use crate::query::{SearchContext, search};
+use crate::api::{self, Request};
+use crate::index::{FileEntry, FileIndex};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush, SYS_COLOR_INDEX, UpdateWindow};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -65,7 +65,8 @@ const COL_ACCESSED: i32 = 6;
 const COL_ATTRS: i32 = 7;
 
 pub struct GuiApp {
-    results: Mutex<Vec<usize>>,
+    /// Rows on screen. Copies, because the live index reorders its entries.
+    results: Mutex<Vec<FileEntry>>,
     /// Outer window size, updated while not minimised or maximised.
     size: Mutex<(i32, i32)>,
 }
@@ -147,7 +148,7 @@ impl GuiApp {
                 WS_EX_CLIENTEDGE,
                 WC_LISTVIEW,
                 w!(""),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | LVS_REPORT | LVS_SHOWSELALWAYS),
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_OWNERDATA),
                 4,
                 32,
                 880,
@@ -314,9 +315,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_NOTIFY => {
-            let nmhdr = &*(lp.0 as *const NMLVDISPINFOW);
-            if nmhdr.hdr.code == LVN_ITEMACTIVATE {
+            let code = (*(lp.0 as *const NMHDR)).code;
+            if code == LVN_ITEMACTIVATE {
                 open_selected(hwnd);
+            } else if code == LVN_GETDISPINFOW {
+                fill_cell(hwnd, &mut (*(lp.0 as *mut NMLVDISPINFOW)).item);
+                return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -388,67 +392,64 @@ fn do_search(hwnd: HWND) {
         let query = String::from_utf16_lossy(&buf[..len.0 as usize]);
 
         let Some(idx) = GLOBAL_INDEX.get() else { return };
-        let files = idx.entries();
-        let ctx = SearchContext::default();
-        let results = search(&query, &files, &ctx, 1_000_000).unwrap_or_default();
+        let (total, rows) = if query.trim().is_empty() {
+            (0, Vec::new())
+        } else {
+            let request = Request { search: query, count: MAX_ROWS, ..Default::default() };
+            api::find(idx, &request).unwrap_or_default()
+        };
 
+        let count = rows.len();
+        if let Some(app) = app_of(hwnd) {
+            *app.results.lock().unwrap() = rows;
+        }
         let list = GetDlgItem(Some(hwnd), IDC_LIST).unwrap();
-        let count = results.len();
-        SendMessageW(
-            list,
-            LVM_SETITEMCOUNT,
-            Some(WPARAM(count)),
-            Some(LPARAM(0)),
-        );
-
-        // Keep every cell buffer alive until after the LVM_SETITEMW calls.
-        let mut texts: Vec<Vec<u16>> = Vec::with_capacity(count * 8);
-        for &i in &results {
-            let f = &files[i];
-            texts.push(wide(&f.name));
-            texts.push(wide(&f.path));
-            texts.push(wide(&f.size_display()));
-            texts.push(wide(&f.extension));
-            texts.push(wide(&format_unix(f.created)));
-            texts.push(wide(&format_unix(f.modified)));
-            texts.push(wide(&format_unix(f.accessed)));
-            texts.push(wide(&format_attrs(f.attributes)));
-        }
-
-        for (row, t) in texts.chunks(8).enumerate() {
-            for (col, text) in t.iter().enumerate() {
-                let item = LVITEMW {
-                    mask: LVIF_TEXT,
-                    iItem: row as i32,
-                    iSubItem: col as i32,
-                    pszText: windows::core::PWSTR(text.as_ptr() as *mut u16),
-                    ..Default::default()
-                };
-                SendMessageW(
-                    list,
-                    LVM_SETITEMW,
-                    Some(WPARAM(row)),
-                    Some(LPARAM(std::ptr::addr_of!(item) as isize)),
-                );
-            }
-        }
+        SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(count)), Some(LPARAM(0)));
 
         let status = GetDlgItem(Some(hwnd), IDC_STATUS).unwrap();
-        let status_text = wide(&format!("{} results found", count));
+        let status_text = wide(&format!("{total} results found"));
         SendMessageW(
             status,
             SB_SETTEXTW,
             Some(WPARAM(0)),
             Some(LPARAM(status_text.as_ptr() as isize)),
         );
+    }
+}
 
-        let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-        if app_ptr != 0 {
-            let app = &*(app_ptr as *const GuiApp);
-            if let Ok(mut r) = app.results.lock() {
-                *r = results;
-            }
-        }
+/// Most rows the list holds; the status bar shows the full count.
+const MAX_ROWS: usize = 100_000;
+
+fn app_of(hwnd: HWND) -> Option<&'static GuiApp> {
+    // The app is leaked at startup, so it outlives every message.
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const GuiApp).as_ref() }
+}
+
+/// The list asks for the text of a visible cell.
+fn fill_cell(hwnd: HWND, item: &mut LVITEMW) {
+    if item.mask.0 & LVIF_TEXT.0 == 0 || item.cchTextMax <= 0 || item.pszText.is_null() {
+        return;
+    }
+    let Some(app) = app_of(hwnd) else { return };
+    let rows = app.results.lock().unwrap();
+    let Some(f) = rows.get(item.iItem as usize) else { return };
+    let mut text: Vec<u16> = cell_text(f, item.iSubItem).encode_utf16().collect();
+    text.truncate(item.cchTextMax as usize - 1);
+    text.push(0);
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), item.pszText.0, text.len()) };
+}
+
+fn cell_text(f: &FileEntry, column: i32) -> String {
+    match column {
+        COL_NAME => f.name.clone(),
+        COL_PATH => f.path.clone(),
+        COL_SIZE => f.size_display(),
+        COL_EXT => f.extension.clone(),
+        COL_CREATED => format_unix(f.created),
+        COL_MODIFIED => format_unix(f.modified),
+        COL_ACCESSED => format_unix(f.accessed),
+        COL_ATTRS => format_attrs(f.attributes),
+        _ => String::new(),
     }
 }
 
@@ -458,8 +459,8 @@ fn copy_selection(hwnd: HWND, full_path: bool) {
         let count =
             SendMessageW(list, LVM_GETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize;
         let mut out = String::new();
-        let Some(idx) = GLOBAL_INDEX.get() else { return };
-        let files = idx.entries();
+        let Some(app) = app_of(hwnd) else { return };
+        let files = app.results.lock().unwrap();
         for row in 0..count {
             let sel = SendMessageW(
                 list,
@@ -516,17 +517,10 @@ fn open_selected(hwnd: HWND) {
         if sel.0 < 0 {
             return;
         }
-        let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-        if app_ptr == 0 {
-            return;
-        }
-        let app = &*(app_ptr as *const GuiApp);
-        let Ok(results) = app.results.lock() else { return };
-        let Some(&i) = results.get(sel.0 as usize) else { return };
-        let Some(idx) = GLOBAL_INDEX.get() else { return };
-        let files = idx.entries();
-        if let Some(f) = files.get(i) {
-            open_explorer(&f.path);
+        let Some(app) = app_of(hwnd) else { return };
+        let path = app.results.lock().unwrap().get(sel.0 as usize).map(|f| f.path.clone());
+        if let Some(path) = path {
+            open_explorer(&path);
         }
     }
 }
@@ -593,4 +587,19 @@ fn format_attrs(a: u32) -> String {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_follow_the_column_order() {
+        let mut f = FileEntry::new("F:\\a\\x.TXT".into(), true, 2);
+        f.size = 2048;
+        f.modified = 1_767_225_600;
+        f.attributes = 0x21;
+        let row: Vec<_> = (0..8).map(|c| cell_text(&f, c)).collect();
+        assert_eq!(row, ["x.TXT", "F:\\a\\x.TXT", "2.00 KB", "txt", "", "2026-01-01 00:00", "", "AR"]);
+    }
 }

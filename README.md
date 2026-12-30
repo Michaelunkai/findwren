@@ -14,13 +14,16 @@
 
 | Module | Role |
 |---|---|
-| `src/index.rs` | Directory-walker index + **EVRT v3** binary DB (save/load roundtrip, dupe counts, sort keys) |
+| `src/ntfs.rs` | Direct MFT enumeration, file records and USN journal (needs elevation; falls back to the walker) |
+| `src/api.rs`, `src/etp.rs`, `src/http.rs`, `src/pipe.rs` | Shared search request, ETP-style JSON server (2111), HTTP server (3030), named-pipe IPC |
+| `src/config.rs` | `Everything.ini` settings |
+| `src/index.rs` | MFT or walker index + **EVRT v3** binary DB (save/load roundtrip, dupe counts, sort keys) |
 | `src/query.rs` | Full Everything search syntax: tokenizer, parser, 26 functions, modifiers, macros, wildcards, regex, size/date ranges, granularity windows |
-| `src/watcher.rs` | `ReadDirectoryChangesW` live index updates |
+| `src/watcher.rs` | Live updates from the NTFS change journal, else `ReadDirectoryChangesW` |
 | `src/gui.rs` | Native Win32 GUI (windows-rs): search edit, results ListView, clipboard, shell-open |
-| `src/main.rs` | CLI: `index` / `search` / `gui` / `watch` / `stats` (clap subcommands) |
+| `src/main.rs` | CLI: `index` / `search` / `gui` / `serve` / `watch` / `stats` / `config` (clap subcommands) |
 
-Legacy v1.0.0 modules are **retained but not compiled** (not declared in `main.rs`) as reference for the next steps: `src/mft.rs` (MFT scan + USN journal IO), `src/store.rs`, `src/engine.rs`, `src/ipc.rs` (named-pipe es.exe protocol), `src/meta.rs`, `src/walk.rs`, `src/util.rs`. Wiring MFT/USN into the active index is the top item in HANDOFF §8.
+Legacy v1.0.0 modules are **retained but not compiled** (not declared in `main.rs`) for reference: `src/mft.rs` (MFT scan + USN journal IO), `src/store.rs`, `src/engine.rs`, `src/ipc.rs` (named-pipe es.exe protocol), `src/meta.rs`, `src/walk.rs`, `src/util.rs`.
 
 ## Search language (verified against official voidtools docs)
 
@@ -43,6 +46,8 @@ audio: doc: exe: image: video: zip:  built-in type macros
 everything-rs index <roots> [-e exclude] [-o index.evi]   build + save index
 everything-rs search <query> [--from-index f.evi] [-l N] [--format json]
 everything-rs gui [roots] [--from-index f.evi]            Win32 window
+everything-rs serve [roots] [--bind ip]                  HTTP :3030, ETP :2111, named pipe
+everything-rs config [key=value ...]                     show or change Everything.ini
 everything-rs watch <paths> [--index-file f.evi]          live updates
 everything-rs stats [roots]                               index statistics
 ```
@@ -52,7 +57,7 @@ everything-rs stats [roots]                               index statistics
 ```bash
 # Rust GNU toolchain — dlltool must be on PATH:
 export PATH="/f/backup/rust/native/mingw64/bin:$PATH"
-cargo test            # 32 unit + 3 integration contract tests
+cargo test            # 74 unit + 4 integration tests
 cargo build --release # -> target/release/everything-rs.exe
 ```
 

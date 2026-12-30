@@ -54,7 +54,7 @@ Date: 2026-12-30 · Project: `F:\downloads\a\everything-rs` · Toolchain: Rust s
 
 ## 6. Remaining unknowns / not implemented
 
-- **MFT/USN direct reading**: real Everything parses the NTFS MFT and USN journal for whole-drive indexing in seconds; this clone walks directories (0.06 s for 2.5k files; a full C:\ walk would be minutes). USN live-update via `ReadDirectoryChangesW` is implemented; journal replay is not.
+- MFT/USN indexing, ETP, HTTP, es flags, INI and pipe IPC were added on 2026-12-31; see HANDOFF.md sections 7 and 8.
 - **Benchmark vs original binary**: real Everything is **not installed** on this machine (checked Program Files, registry uninstall keys, PATH — all empty), so side-by-side timing/diff was impossible; semantics were verified against official docs instead.
-- Not implemented: ETP server (2111), HTTP server (3030), `es.exe`-compatible flag set, INI config file, Everything.exe IPC, content indexing (`content:` function parses but no file-content scan).
+- Not implemented: content indexing (`content:` has no cache).
 - DB format is custom (EVRT v3), not voidtools' `.db` format.

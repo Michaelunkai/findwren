@@ -13,13 +13,12 @@ the mingw64 dir — builds fail without it on PATH:
 
 ```bash
 export PATH="/f/backup/rust/native/mingw64/bin:$PATH"
-cargo test            # 32 tests, must stay 0 failed
+cargo test            # 74 unit + 4 integration, must stay 0 failed
 cargo build --release # -> target/release/everything-rs.exe
 ```
 
 Rules: never `rustup default` / mvc toolchain, never add `.cargo/config.toml`
-linker or `--target`. Only warning allowed today: unused `tokio` dependency
-(remove it from Cargo.toml or use it).
+linker or `--target`.
 
 GUI launch (no computer-use here):
 ```powershell
@@ -30,8 +29,16 @@ Get-Process everything-rs   # confirm running + MainWindowTitle "Everything"
 
 CLI subcommands (clap, `src/main.rs`): `index <roots> [-e exclude] [-o out]`,
 `search <query> [-l limit] [--from-index path] [-f text|json]`,
-`gui [roots] [--from-index path]`, `watch <paths> [--index-file path]`,
-`stats [--from-index path]`.
+`gui [roots] [--from-index path] [--search text]`,
+`serve [roots] [--from-index path] [--http-port n] [--etp-port n] [--bind ip]`,
+`watch <paths> [--index-file path]`, `stats [--from-index path]`,
+`config [key=value ...]`. Global: `--config file`, `--no-mft`.
+
+`search` without `--from-index` asks a running instance over the pipe first.
+es-style flags: `-n` name only, `-path <folder>` search inside it, `-size` size
+column, `-case`/`-i`, `-w` whole words, `-p` match full path, `-regex`/`-r`,
+`-s` sort by path, `-sort <key>[-descending]`, `-json`. Note `-n` differs from
+real es.exe, where it is the result limit (here `-l`).
 
 ---
 
@@ -39,15 +46,19 @@ CLI subcommands (clap, `src/main.rs`): `index <roots> [-e exclude] [-o out]`,
 
 | File | Lines | Contents |
 |---|---|---|
-| `src/index.rs` | ~1203 | `FileEntry` (path/name/extension/parent/size/created/modified/accessed/attributes:u32/is_file/depth:u32), `FileIndex` (HashMap by path + dupe counts), walker `build()` (stack-based, depth-tracked), `upsert`/`remove`/`apply_changes`, `save`/`load` (binary EVRT), `sort_entries` (SortKey + Descending), `dupe_counts`, `stat_path`, filetime<->unix conversions. |
+| `src/index.rs` | `FileEntry`, `FileIndex` (HashMap by path + dupe counts), `build()` (MFT for NTFS volume roots, walker otherwise), `apply_batch` (live changes; the file system is the truth), `save`/`load` (binary EVRT). |
+| `src/ntfs.rs` | Volume handle ioctls: MFT enumeration, file records (size, times, hard links), USN journal, `DirTree` (record number to path). |
+| `src/api.rs` | One search request/response used by CLI, pipe, HTTP and ETP. |
+| `src/etp.rs`, `src/http.rs`, `src/pipe.rs` | Servers. Std threads, listeners and pipe name injected for tests. |
+| `src/config.rs` | `Everything.ini` in `%APPDATA%\everything-rs`. |
 | `src/query.rs` | ~1914 | tokenizer → parser → evaluator. See §4 for the full syntax spec. |
 | `src/gui.rs` | ~537 | Win32 GUI via windows-rs 0.101: search edit, ListView (Name/Path/Size/Ext/Modified), clipboard `CF_UNICODETEXT`, `ShellExecuteW` open, status bar. |
-| `src/watcher.rs` | ~75 | `FileWatcher` over `ReadDirectoryChangesW`, emits `ChangeBatch { added, removed }`. |
+| `src/watcher.rs` | `LiveUpdates`: change journal per NTFS volume root (polled every 250 ms), `FileWatcher` (`ReadDirectoryChangesW`) for everything else. |
 | `src/main.rs` | ~223 | CLI wiring; gui spawns watcher thread then `gui::GuiApp::run(index)`. |
 | `tests/logic.rs` | ~60 | Integration contract tests (help/version, stats, index+search roundtrip) against the subcommand CLI. Adapted 2026-12-30 from the old es-style `-q/-n` contract. |
 
 **Legacy v1.0.0 modules — retained, NOT compiled** (not declared in `main.rs`;
-cargo ignores them). Reference code for the MFT/USN/IPC work in §8:
+cargo ignores them). Superseded by `ntfs.rs`, `watcher.rs` and `pipe.rs`:
 `src/mft.rs` (MFT scan + `FSCTL_ENUM_USN_DATA` / `FSCTL_READ_USN_JOURNAL` IO),
 `src/store.rs` (entry store + cache I/O), `src/engine.rs` (USN delta logic),
 `src/ipc.rs` (named-pipe es.exe protocol), `src/meta.rs` (lazy metadata),
@@ -152,7 +163,11 @@ without colon is literal text.
 
 ---
 
-## 5. Test map (32 unit + 3 integration, all green as of 2026-12-30)
+## 5. Test map (74 unit + 4 integration, all green as of 2026-12-31)
+
+Each module carries its own tests; byte layouts are asserted offset by offset
+in `ntfs::tests`, frames in `etp::tests`. Nothing in the suite needs elevation.
+The lists below predate `ntfs`, `api`, `etp`, `http`, `pipe` and `config`.
 
 Integration (`tests/logic.rs`, 3): `help_and_version_work` (help documents
 subcommands; version starts with "everything-rs 1."),
@@ -209,7 +224,32 @@ code happens to do.
 
 ---
 
-## 7. Verification evidence (2026-12-30)
+10. **Search handles** were closed with `CloseHandle`; `FindFirstFileExW` needs
+    `FindClose`. Junctions were followed by the walker.
+11. **GUI list stayed empty**: `LVM_SETITEMW` on rows never inserted. The list
+    is now `LVS_OWNERDATA` and asks for cells (`fill_cell`).
+12. **Whole-word search** matched every name shorter than the query.
+13. **Wildcards ignored case options**; regexes were compiled per entry.
+
+Known and left alone: `wildcard_match` is anchored at the start only, so
+`*.rs` also matches `a.rsx`. §4 says "fully anchored", but the test
+`wildcards_match_whole_name` pins `rep?rt` matching `report.final.pdf`.
+
+---
+
+## 7. Verification evidence
+
+2026-12-31, F: (NTFS, 1.2M files), elevated, warm cache, same binary:
+
+| Run | `index F:\` (MFT) | `--no-mft index F:\` (walker) |
+|---|---|---|
+| 1 | 4.43 s, 1207434 files, 157806 folders | 7.18 s, 1207430 files, 157806 folders |
+| 2 | 4.25 s, 1207433 files, 157806 folders | 7.43 s, 1207430 files, 157806 folders |
+
+Both sides fill names, sizes, times and attributes. About 1.4 s of each run is
+the shared sort and map building.
+
+2026-12-30:
 
 - `cargo test` → 32 passed / 0 failed.
 - Release exe built; CLI smoke: indexed `F:/downloads/a/everything-rs` →
@@ -225,24 +265,25 @@ code happens to do.
 
 ## 8. Remaining work (priority order)
 
-1. **MFT/USN direct indexing** — real Everything reads the NTFS MFT + replays
-   the USN journal for whole-drive indexing in seconds. Current walker is
-   fine for small roots but minutes on full C:\. This is the biggest fidelity
-   gap. **Reference code already in repo (not compiled):** `src/mft.rs`
-   (FSCTL_ENUM_USN_DATA scan, 28-byte MFT_ENUM_DATA_V0, EOF=38),
-   `src/store.rs`, `src/engine.rs` (USN delta), `src/ipc.rs` (named pipe).
-   Entry points to wire: `FileIndex::build` (walker) and `watcher.rs`.
-2. **Content indexing** — `content:` function parses but no file-content scan;
-   needs a background scanner + per-file content cache in the DB.
-3. **HTTP server (port 3030)** — JSON API like voidtools' (`?search=...&json=1`).
-4. **ETP server (port 2111)** — Everything Transfer Protocol (TCP, length-prefixed
-   JSON requests) for remote control.
-5. **es.exe-compatible CLI** — flag set: `-n` name only, `-path`, `-size`,
-   `-case`, `-w` whole words, `-s`/`-w` sort, `-json`, etc.
-6. **INI config** (`Everything.ini`) — settings persistence, startup options.
-7. **Everything.exe IPC** — single-instance + command passing to a running GUI.
-8. Minor: remove unused `tokio` dep (only cargo warning); DB format is custom
-   EVRT v3, not voidtools' `.db` (fine — document, don't mimic).
+1. **Content indexing**: `content:` reads files during the search; it needs a
+   background scanner and a per-file cache.
+2. **Wildcard end anchoring**: see the note in §6.
+3. **GUI refresh** while the index changes; today a new search or F5 shows it.
+
+Design notes for what is done:
+
+- `FSCTL_ENUM_USN_DATA` yields one name per file and no size or times.
+  `FSCTL_GET_NTFS_FILE_RECORD` (`0x00090068`) supplies the rest from the NTFS
+  cache. Reading the raw `$MFT` extents instead was disk bound (8.9 s on F:).
+- NTFS answers the enumeration with V2 records although the maximum is 3.
+- EVRT v3 has no journal position. An index loaded from disk is brought up to
+  date by replaying journal records newer than its build time.
+- `path=1` selects the path column (§10.9); in voidtools' HTTP API it means
+  "match path", which is `match_path=1` here.
+- Real voidtools ETP is FTP plus `SITE EVERYTHING`. The JSON framing in §10.9
+  is ours, so voidtools clients cannot connect to it.
+- Servers bind 127.0.0.1 and have no authentication. Think before changing
+  `server_bindings`.
 
 ## 9. Environment constraints (global, apply to every session)
 
