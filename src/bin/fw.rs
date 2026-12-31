@@ -402,9 +402,8 @@ fn main() -> Result<()> {
             println!("Building index for {:?}...", roots);
             let start = Instant::now();
 
-            let index = FileIndex::with_config(roots.clone(), exclude.clone());
-            index.set_use_mft(cfg.use_mft);
-            index.build(&roots, &exclude)?;
+            cfg.exclude = exclude;
+            let index = app::build_index(roots, &cfg)?;
 
             let duration = start.elapsed();
             let stats = index.stats();
