@@ -10,14 +10,16 @@ mod window;
 
 use crate::app;
 use crate::config::Config;
-use crate::index::FileIndex;
+use crate::index::{Delta, FileIndex};
 use crate::shell::wide;
 use crate::watcher::LiveUpdates;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
+use window::Job;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
@@ -47,8 +49,9 @@ pub(crate) struct App {
     /// Hidden window that owns the tray icon and receives requests.
     hub: AtomicIsize,
     live: Mutex<Option<LiveUpdates>>,
-    /// Open search windows.
+    /// Open search windows, and the channels to their workers.
     pub windows: Mutex<Vec<isize>>,
+    pub workers: Mutex<Vec<Sender<Job>>>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -98,6 +101,16 @@ impl App {
         }
     }
 
+    /// Pass a change on to every window's worker.
+    pub fn index_changed(&self, delta: Delta) {
+        if delta.is_empty() {
+            return;
+        }
+        let delta = Arc::new(delta);
+        self.workers.lock().unwrap().retain(|w| w.send(Job::Changed(Arc::clone(&delta))).is_ok());
+        self.broadcast(WM_INDEX_CHANGED);
+    }
+
     /// Change the settings and write them to disk.
     pub fn update_config(&self, change: impl FnOnce(&mut Config)) {
         let mut c = self.config.lock().unwrap();
@@ -127,7 +140,7 @@ impl App {
             self.ready.store(true, Ordering::Release);
             self.broadcast(WM_INDEX_READY);
             // Searchable now; what changed since the index was stored follows.
-            match app::follow_changes(&self.index, &cfg, move || self.broadcast(WM_INDEX_CHANGED)) {
+            match app::follow_changes(&self.index, &cfg, move |d| self.index_changed(d)) {
                 Ok(l) => *self.live.lock().unwrap() = Some(l),
                 Err(e) => eprintln!("live updates unavailable: {e:#}"),
             }
@@ -200,6 +213,7 @@ pub fn run(cfg: Config, config_path: PathBuf, launch: Launch) -> Result<()> {
         hub: AtomicIsize::new(0),
         live: Mutex::new(None),
         windows: Mutex::new(Vec::new()),
+        workers: Mutex::new(Vec::new()),
     });
     let a = app();
     let hub = create_hub()?;

@@ -5,8 +5,9 @@
 //! Difference: `path=1` selects the path column here; full-path matching is
 //! `match_path=1`.
 
-use crate::index::{FILETIME_TO_UNIX_EPOCH, FileEntry, FileIndex, SortKey, sort_positions};
-use crate::query::{SearchContext, search};
+use crate::index::{Delta, FILETIME_TO_UNIX_EPOCH, FileEntry, FileIndex, SortKey, key_value, sort_positions};
+use std::collections::HashSet;
+use crate::query::{SearchContext, needs_whole_index, search};
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
 use serde_json::{Map, Value, json};
@@ -167,8 +168,7 @@ pub fn group_digits(n: u64) -> String {
     out
 }
 
-/// Total number of matches, and the requested window of them.
-pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<Arc<FileEntry>>)> {
+fn prepare(r: &Request) -> (SearchContext, String, String) {
     let ctx = SearchContext {
         match_path_default: r.match_path,
         whole_words_default: r.whole_word,
@@ -177,8 +177,74 @@ pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<Arc<FileEntry>
         ..Default::default()
     };
     // In regex mode the whole text is one pattern, spaces and all.
-    let search_text = if r.regex && !r.search.contains('"') { format!("\"{}\"", r.search) } else { r.search.clone() };
+    let text = if r.regex && !r.search.contains('"') { format!("\"{}\"", r.search) } else { r.search.clone() };
     let within = r.within.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    (ctx, text, within)
+}
+
+fn is_within(f: &FileEntry, folder: &str) -> bool {
+    f.path.to_lowercase().strip_prefix(folder).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Carry index changes over to the complete, sorted result of `r`. None when
+/// that needs a new search. Costs one pass over the rows, not over the index.
+pub fn update(rows: &[Arc<FileEntry>], r: &Request, deltas: &[Arc<Delta>]) -> Option<Vec<Arc<FileEntry>>> {
+    let (ctx, text, within) = prepare(r);
+    let key = r.sort?;
+    if deltas.iter().any(|d| d.rebuilt) || needs_whole_index(&text) {
+        return None;
+    }
+    let mut gone: HashSet<*const FileEntry> = HashSet::new();
+    let mut added: Vec<Arc<FileEntry>> = Vec::new();
+    for d in deltas {
+        added.retain(|a| !d.removed.iter().any(|r| Arc::ptr_eq(a, r)));
+        gone.extend(d.removed.iter().map(Arc::as_ptr));
+        added.extend(d.added.iter().cloned());
+    }
+    // A search that ran after the change has these already.
+    gone.extend(added.iter().map(Arc::as_ptr));
+    if !text.trim().is_empty() {
+        let hits = search(&text, &added, &ctx, usize::MAX).ok()?;
+        added = hits.into_iter().map(|i| Arc::clone(&added[i])).collect();
+    }
+    if !within.is_empty() {
+        added.retain(|f| is_within(f, &within));
+    }
+
+    let mut out: Vec<_> = rows.iter().filter(|f| !gone.contains(&Arc::as_ptr(f))).cloned().collect();
+    let before = |a: &FileEntry, k: &crate::index::KeyValue| {
+        let a = key_value(a, key);
+        if r.ascending { a <= *k } else { a >= *k }
+    };
+    let mut places: Vec<(usize, Arc<FileEntry>)> = added
+        .into_iter()
+        .map(|f| {
+            let k = key_value(&f, key);
+            (out.partition_point(|a| before(a, &k)), f)
+        })
+        .collect();
+    places.sort_by(|a, b| {
+        let by_key = key_value(&a.1, key).cmp(&key_value(&b.1, key));
+        a.0.cmp(&b.0).then(if r.ascending { by_key } else { by_key.reverse() })
+    });
+    if !places.is_empty() {
+        let mut merged = Vec::with_capacity(out.len() + places.len());
+        let mut rest = out.into_iter();
+        let mut taken = 0;
+        for (at, f) in places {
+            merged.extend(rest.by_ref().take(at - taken));
+            taken = at;
+            merged.push(f);
+        }
+        merged.extend(rest);
+        out = merged;
+    }
+    Some(out)
+}
+
+/// Total number of matches, and the requested window of them.
+pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<Arc<FileEntry>>)> {
+    let (ctx, search_text, within) = prepare(r);
     index.with_entries(|files| {
         let mut hits = if r.search.trim().is_empty() {
             (0..files.len()).collect()
@@ -186,10 +252,7 @@ pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<Arc<FileEntry>
             search(&search_text, files, &ctx, usize::MAX)?
         };
         if !within.is_empty() {
-            hits.retain(|&i| {
-                let p = files[i].path.to_lowercase();
-                p.strip_prefix(&within).is_some_and(|rest| rest.starts_with('\\'))
-            });
+            hits.retain(|&i| is_within(&files[i], &within));
         }
         if let Some(key) = r.sort {
             // Few hits: sort them. Many: pick them out of the cached full order.
@@ -317,5 +380,34 @@ pub mod tests {
         assert!(Request::from_json(&json!([1])).is_err());
         assert!(Request::from_json(&json!({"count": "many"})).is_err());
         assert!(Request::from_json(&json!({"search": {"a": 1}})).is_err());
+    }
+
+    #[test]
+    fn updates_equal_a_new_search() {
+        for (search, sort) in [("report", "size-descending"), ("report", "name"), ("", "date-modified"), ("ext:md", "path"), ("!old", "size")] {
+            let idx = sample();
+            let r = req(&[("search", search), ("sort", sort), ("count", "999")]);
+            let rows = find(&idx, &r).unwrap().1;
+            let new = |p: &str, size| {
+                let mut e = FileEntry::new(p, true, 2);
+                e.size = size;
+                e
+            };
+            let one = idx.apply_changes(&["F:\\a\\Report.txt".into()], vec![new("F:\\b\\reporter.md", 5), new("F:\\c\\report2.md", 15)]);
+            let two = idx.apply_changes(&["F:\\c\\report2.md".into()], vec![new("F:\\c\\report3.md", 25), new("F:\\c\\x.txt", 1)]);
+            let names = |v: &[Arc<FileEntry>]| v.iter().map(|e| (e.path.to_string(), e.size)).collect::<Vec<_>>();
+            let deltas = [Arc::new(one), Arc::new(two)];
+            let mut updated = names(&update(&rows, &r, &deltas).unwrap());
+            let fresh = find(&idx, &r).unwrap().1;
+            // Applying changes the search already saw must not repeat rows.
+            assert_eq!(update(&fresh, &r, &deltas).unwrap().len(), fresh.len(), "{search}");
+            let mut fresh = names(&fresh);
+            if sort == "date-modified" {
+                (updated.sort(), fresh.sort()); // all but one share a date
+            }
+            assert_eq!(updated, fresh, "{search} {sort}");
+        }
+        let r = req(&[("search", "dupe:"), ("sort", "name")]);
+        assert!(update(&[], &r, &[]).is_none(), "depends on all entries");
     }
 }

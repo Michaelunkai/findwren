@@ -193,6 +193,21 @@ pub struct FileIndex {
     order: Mutex<Option<(u64, SortKey, Arc<Vec<u32>>)>>,
 }
 
+/// What a change did to the index.
+#[derive(Debug, Default)]
+pub struct Delta {
+    pub removed: Vec<Arc<FileEntry>>,
+    pub added: Vec<Arc<FileEntry>>,
+    /// Everything was indexed again; the lists are empty.
+    pub rebuilt: bool,
+}
+
+impl Delta {
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty() && self.added.is_empty() && !self.rebuilt
+    }
+}
+
 struct IndexInner {
     /// Shared, so result lists stay valid while the index changes.
     entries: Vec<Arc<FileEntry>>,
@@ -289,33 +304,20 @@ impl FileIndex {
 
     /// Insert or replace one entry. Returns true when the index changed.
     pub fn upsert(&self, entry: FileEntry) -> bool {
-        let mut inner = self.inner.write().unwrap();
-        let changed = inner.put(entry);
-        if changed {
-            self.version.fetch_add(1, Ordering::Release);
-        }
-        changed
+        !self.apply_changes(&[], vec![entry]).is_empty()
     }
 
     /// Remove a path. Returns true when something was removed.
     pub fn remove(&self, path: &str) -> bool {
-        self.apply_changes(&[path.to_string()], Vec::new())
+        !self.apply_changes(&[path.to_string()], Vec::new()).is_empty()
     }
 
     /// Apply removals (folders take their contents with them), then additions.
-    /// Returns true when the index changed.
-    pub fn apply_changes(&self, removed: &[String], added: Vec<FileEntry>) -> bool {
+    pub fn apply_changes(&self, removed: &[String], added: Vec<FileEntry>) -> Delta {
         let mut inner = self.inner.write().unwrap();
-        let mut touched = false;
-        let mut folders: HashSet<Arc<str>> = HashSet::new();
-        for p in removed {
-            if let Some(e) = inner.take(p) {
-                touched = true;
-                if !e.is_file {
-                    folders.insert(e.path.clone());
-                }
-            }
-        }
+        let mut delta = Delta::default();
+        delta.removed.extend(removed.iter().filter_map(|p| inner.take(p)));
+        let folders: HashSet<Arc<str>> = delta.removed.iter().filter(|e| !e.is_file).map(|e| Arc::clone(&e.path)).collect();
         if !folders.is_empty() {
             let inside: Vec<Arc<str>> = inner
                 .entries
@@ -323,27 +325,29 @@ impl FileIndex {
                 .filter(|e| ancestors(&e.path).any(|a| folders.contains(a)))
                 .map(|e| e.path.clone())
                 .collect();
-            for p in inside {
-                inner.take(&p);
-            }
+            delta.removed.extend(inside.iter().filter_map(|p| inner.take(p)));
         }
         for e in added {
-            touched |= inner.put(e);
+            if let Some((old, new)) = inner.put(e) {
+                delta.removed.extend(old);
+                delta.added.push(new);
+            }
         }
-        if touched {
+        if !delta.is_empty() {
             self.version.fetch_add(1, Ordering::Release);
         }
-        touched
+        delta
     }
 
     /// Apply a watcher batch. The file system is the source of truth: paths
     /// reported as added that no longer exist are removed.
-    pub fn apply_batch(&self, batch: &ChangeBatch) -> bool {
+    pub fn apply_batch(&self, batch: &ChangeBatch) -> Delta {
         if batch.rescan {
             // Not the configured roots: an index loaded from disk has none.
             let roots = self.top_folders();
             let exclude = self.inner.read().unwrap().exclude.clone();
-            return !roots.is_empty() && self.build(&roots, &exclude).is_ok();
+            let rebuilt = !roots.is_empty() && self.build(&roots, &exclude).is_ok();
+            return Delta { rebuilt, ..Default::default() };
         }
         let exclude = lower_excludes(&self.inner.read().unwrap().exclude);
         let mut removed = batch.removed.clone();
@@ -871,22 +875,25 @@ fn assemble(
 // ------------------------------------------------------------------ index internals
 
 impl IndexInner {
-    /// Insert or replace. Returns true when something changed.
-    fn put(&mut self, e: FileEntry) -> bool {
+    /// Insert or replace: the old entry, if any, and the new one. None when
+    /// nothing changed.
+    fn put(&mut self, e: FileEntry) -> Option<(Option<Arc<FileEntry>>, Arc<FileEntry>)> {
         let e = Arc::new(e);
-        match self.by_path.get(&e.path) {
-            Some(&i) if self.entries[i] == e => return false,
+        let old = match self.by_path.get(&e.path) {
+            Some(&i) if self.entries[i] == e => return None,
             Some(&i) => {
                 let old = std::mem::replace(&mut self.entries[i], e.clone());
                 self.count(&old, -1);
+                Some(old)
             }
             None => {
                 self.by_path.insert(e.path.clone(), self.entries.len());
                 self.entries.push(e.clone());
+                None
             }
-        }
+        };
         self.count(&e, 1);
-        true
+        Some((old, e))
     }
 
     /// Remove one path in constant time (the last entry fills the hole).
@@ -929,21 +936,47 @@ fn recompute_stats(inner: &mut IndexInner) {
     inner.stats.total_size = size;
 }
 
-/// Sort positions by one key; ties keep their order. Folders have no size and
-/// come before the smallest file.
-pub fn sort_positions(p: &mut [u32], entries: &[Arc<FileEntry>], key: SortKey) {
-    let at = |i: &u32| &entries[*i as usize];
+/// Sort key of one entry. Folders have no size and come before the smallest
+/// file.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeyValue {
+    Number(u64),
+    Text(String),
+}
+
+pub fn key_value(e: &FileEntry, key: SortKey) -> KeyValue {
     match key {
-        SortKey::Name => p.sort_by_cached_key(|i| at(i).name().to_lowercase()),
-        SortKey::FullPath => p.sort_by_cached_key(|i| at(i).path.to_lowercase()),
-        SortKey::Parent => p.sort_by_cached_key(|i| at(i).parent().to_lowercase()),
-        SortKey::Extension => p.sort_by_cached_key(|i| at(i).extension().to_lowercase()),
-        SortKey::Size => p.sort_by_key(|i| if at(i).is_file { at(i).size + 1 } else { 0 }),
-        SortKey::Created => p.sort_by_key(|i| at(i).created),
-        SortKey::Modified => p.sort_by_key(|i| at(i).modified),
-        SortKey::Accessed => p.sort_by_key(|i| at(i).accessed),
-        SortKey::Attributes => p.sort_by_key(|i| at(i).attributes),
+        SortKey::Name => KeyValue::Text(e.name().to_lowercase()),
+        SortKey::FullPath => KeyValue::Text(e.path.to_lowercase()),
+        SortKey::Parent => KeyValue::Text(e.parent().to_lowercase()),
+        SortKey::Extension => KeyValue::Text(e.extension().to_lowercase()),
+        SortKey::Size => KeyValue::Number(if e.is_file { e.size + 1 } else { 0 }),
+        SortKey::Created => KeyValue::Number(e.created),
+        SortKey::Modified => KeyValue::Number(e.modified),
+        SortKey::Accessed => KeyValue::Number(e.accessed),
+        SortKey::Attributes => KeyValue::Number(e.attributes as u64),
     }
+}
+
+/// Sort positions by one key; ties keep their order.
+pub fn sort_positions(p: &mut [u32], entries: &[Arc<FileEntry>], key: SortKey) {
+    let sorted = |part: &[u32]| {
+        let mut v: Vec<(KeyValue, u32)> = part.iter().map(|&i| (key_value(&entries[i as usize], key), i)).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    };
+    let mut all = if p.len() < 20_000 {
+        sorted(p)
+    } else {
+        // Sort parts in parallel; the final sort only merges the runs.
+        std::thread::scope(|s| {
+            let sorted = &sorted;
+            let parts: Vec<_> = p.chunks(p.len().div_ceil(8)).map(|c| s.spawn(move || sorted(c))).collect();
+            parts.into_iter().flat_map(|t| t.join().expect("sort thread")).collect::<Vec<_>>()
+        })
+    };
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    p.iter_mut().zip(all).for_each(|(p, (_, i))| *p = i);
 }
 
 // ------------------------------------------------------------------ binary io
@@ -1093,7 +1126,7 @@ mod tests {
             idx.upsert(entry(p, f, n));
         }
         assert_eq!((idx.stats().total_files, idx.stats().total_folders, idx.stats().total_size), (3, 1, 12));
-        assert!(idx.apply_changes(&["F:\\d".into()], vec![]));
+        assert_eq!(idx.apply_changes(&["F:\\d".into()], vec![]).removed.len(), 3);
         assert_eq!(idx.len(), 1);
         assert_eq!((idx.stats().total_files, idx.stats().total_folders, idx.stats().total_size), (1, 0, 5));
         assert_eq!(idx.get("F:\\d2\\c.txt").unwrap().size, 5);
@@ -1178,10 +1211,10 @@ mod tests {
         idx.upsert(entry(&p("gone.txt"), true, 1));
 
         let batch = ChangeBatch { added: vec![p("sub"), p("gone.txt")], ..Default::default() };
-        assert!(idx.apply_batch(&batch));
+        assert!(!idx.apply_batch(&batch).is_empty());
         assert!(idx.get(&p("gone.txt")).is_none(), "vanished path must be dropped");
         assert_eq!(idx.get(&p("sub\\x.txt")).expect("contents of a new folder").size, 5);
-        assert!(!idx.apply_batch(&batch), "nothing changed the second time");
+        assert!(idx.apply_batch(&batch).is_empty(), "nothing changed the second time");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1194,9 +1227,9 @@ mod tests {
         let path = dir.join("a.txt").to_string_lossy().to_string();
         let idx = FileIndex::new(); // no roots, as after load()
         idx.upsert(entry(&path, true, 1));
-        assert!(idx.apply_batch(&ChangeBatch { rescan: true, ..Default::default() }));
+        assert!(idx.apply_batch(&ChangeBatch { rescan: true, ..Default::default() }).rebuilt);
         assert_eq!(idx.len(), 2);
-        assert!(!FileIndex::new().apply_batch(&ChangeBatch { rescan: true, ..Default::default() }));
+        assert!(FileIndex::new().apply_batch(&ChangeBatch { rescan: true, ..Default::default() }).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

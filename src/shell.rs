@@ -304,7 +304,7 @@ impl Icons {
     pub fn get(&mut self, path: &str, extension: &str, is_file: bool) -> i32 {
         let own = matches!(extension, "exe" | "ico" | "lnk" | "url" | "cur" | "scr" | "msc");
         let key = match (is_file, own) {
-            (false, _) => "\\".to_string(),
+            (false, _) => "folder".to_string(),
             (true, true) => path.to_string(),
             (true, false) => format!(".{extension}"),
         };

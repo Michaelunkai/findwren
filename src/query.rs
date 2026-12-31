@@ -1,10 +1,9 @@
 //! Search syntax, compatible with voidtools Everything: tokenizer, parser, evaluator.
 //!
 //! Grammar (Everything 1.5):
-//!   query   := or_expr
-//!   or_expr := and_expr ( '|' and_expr )*     // OR binds tighter than AND by default
-//!   and_expr := unary+                        // whitespace = AND
-//!   unary   := '!' unary | '<' or_expr '>' | term
+//!   query   := or_expr+                       // whitespace = AND
+//!   or_expr := unary ( '|' unary )*           // binds tighter than AND
+//!   unary   := '!' unary | '<' query '>' | term
 //!   term    := [mods] [function ':'] value
 //!
 //! Modifiers may be negated with `no-`, hyphens are optional, and a `*` suffix
@@ -242,46 +241,32 @@ enum Node {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
-    or_precedence: bool,
     /// `?modifier:` state carried across terms.
     global: TermMods,
 }
 
 impl Parser {
+    /// Terms side by side must all match; `|` binds tighter than the space:
+    /// `a b | c` means `a` and one of `b`, `c`.
     fn parse(&mut self) -> Result<Node> {
-        if self.or_precedence {
-            self.or_expr()
-        } else {
-            self.and_expr()
-        }
-    }
-
-    fn or_expr(&mut self) -> Result<Node> {
-        let first = self.and_expr()?;
-        if !self.peek_is(Tok::Or) {
-            return Ok(first);
-        }
-        let mut alts = vec![first];
-        while self.peek_is(Tok::Or) {
-            self.pos += 1;
-            alts.push(self.and_expr()?);
-        }
-        Ok(Node::Or(alts))
-    }
-
-    fn and_expr(&mut self) -> Result<Node> {
         let mut terms = Vec::new();
-        loop {
-            if self.at_end() || self.peek_is(Tok::Or) || self.peek_is(Tok::RAngle) {
-                break;
-            }
-            terms.push(self.unary()?);
+        while !self.at_end() && !self.peek_is(Tok::RAngle) {
+            terms.push(self.or_expr()?);
         }
         match terms.len() {
             0 => Err(anyhow!("Empty search term")),
             1 => Ok(terms.pop().unwrap()),
             _ => Ok(Node::And(terms)),
         }
+    }
+
+    fn or_expr(&mut self) -> Result<Node> {
+        let mut alts = vec![self.unary()?];
+        while self.peek_is(Tok::Or) {
+            self.pos += 1;
+            alts.push(self.unary()?);
+        }
+        Ok(if alts.len() == 1 { alts.pop().unwrap() } else { Node::Or(alts) })
     }
 
     fn unary(&mut self) -> Result<Node> {
@@ -298,7 +283,7 @@ impl Parser {
                 self.pos += 1;
                 if self.peek_is(Tok::LAngle) {
                     self.pos += 1;
-                    let inner = self.or_expr()?;
+                    let inner = self.parse()?;
                     if !self.peek_is(Tok::RAngle) {
                         return Err(anyhow!("Missing closing '>'"));
                     }
@@ -318,7 +303,7 @@ impl Parser {
 
         if self.peek_is(Tok::LAngle) {
             self.pos += 1;
-            let inner = self.or_expr()?;
+            let inner = self.parse()?;
             if !self.peek_is(Tok::RAngle) {
                 return Err(anyhow!("Missing closing '>'"));
             }
@@ -716,7 +701,6 @@ pub fn search<T: Borrow<FileEntry> + Sync>(query: &str, files: &[T], ctx: &Searc
     let mut parser = Parser {
         toks,
         pos: 0,
-        or_precedence: true,
         global: TermMods::default(),
     };
     let ast = parser.parse()?;
@@ -1057,7 +1041,7 @@ enum Granularity {
 }
 
 /// Numbers match a window: a plain number only itself, a number with a unit
-/// everything shown as that many units, rounded up (`size:2kb` is 1025..=2048).
+/// the kilobyte that ends there (`size:2kb` is 1025..=2048).
 fn eval_numeric(spec: &str, value: u64, gran: Granularity) -> bool {
     let s = spec.trim();
     if s.is_empty() {
@@ -1069,8 +1053,8 @@ fn eval_numeric(spec: &str, value: u64, gran: Granularity) -> bool {
         if gran == Granularity::Count || unit == 1 {
             return Some((v as i128 - 1, v as i128));
         }
-        let top = v.div_ceil(unit) as i128 * unit as i128;
-        Some((top - unit as i128, top))
+        let top = v.div_ceil(1024) as i128 * 1024;
+        Some((top - 1024, top))
     };
     let value = value as i128;
     if let Some((a, b)) = split_range(s) {
@@ -1239,6 +1223,12 @@ fn uses(n: &Node, test: &dyn Fn(&str) -> bool) -> bool {
         Node::Or(v) | Node::And(v) => v.iter().any(|n| uses(n, test)),
         Node::Not(b) => uses(b, test),
     }
+}
+
+/// True when a change to one entry can alter the result for others.
+pub fn needs_whole_index(query: &str) -> bool {
+    let q = query.to_lowercase();
+    ["dupe:", "empty:", "count:", "content:", "child:"].iter().any(|f| q.contains(f))
 }
 
 /// The smallest `count:n` in the search.
@@ -1713,9 +1703,9 @@ mod tests {
         let b = fe("banana.txt", "C:\\banana.txt", "txt", 1, true);
         let c = fe("cherry.txt", "C:\\cherry.txt", "txt", 1, true);
         // Default: OR binds tighter than AND (space).
-        // apple | banana cherry  ->  apple OR (banana AND cherry) = apple only
-        assert_eq!(run("apple | banana cherry", &[a.clone(), b.clone(), c.clone()]), 1);
-        // Group forces AND inside: (apple OR banana) AND cherry = nothing.
+        // apple | banana cherry  ->  (apple OR banana) AND cherry = nothing
+        assert_eq!(run("apple | banana cherry", &[a.clone(), b.clone(), c.clone()]), 0);
+        assert_eq!(run("txt apple | banana", &[a.clone(), b.clone(), c.clone()]), 2);
         assert_eq!(run("<apple | banana> cherry", &[a.clone(), b.clone(), c.clone()]), 0);
         // Inside a group, space is AND: <apple banana> needs both = nothing.
         assert_eq!(run("<apple banana> | cherry", &[a.clone(), b.clone(), c.clone()]), 1);
@@ -1740,6 +1730,8 @@ mod tests {
             assert_eq!(run(q, &[k.clone()]), n, "{q}");
         }
         assert_eq!(run("size:1kb", &[f.clone()]), 0);
+        assert_eq!(run("size:>=1mb", &[k.clone()]), 0);
+        assert_eq!(run("size:1mb", &[k.clone()]), 0);
         assert_eq!(run("size:=5mb", &[f.clone()]), 1);
         assert_eq!(run("size:4mb..6mb", &[f.clone()]), 1);
         assert_eq!(run("size:4mb-6mb", &[f.clone()]), 1);

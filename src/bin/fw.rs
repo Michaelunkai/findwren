@@ -349,7 +349,7 @@ fn run_watch(paths: Vec<PathBuf>, index_file: Option<PathBuf>, cfg: &Config) -> 
         cfg.use_mft,
         Arc::new(move |mut batch: ChangeBatch| {
             batch.added.retain(|p| p.to_lowercase() != own);
-            if target.apply_batch(&batch) {
+            if !target.apply_batch(&batch).is_empty() {
                 flag.store(true, Ordering::Relaxed);
                 println!("Changes: {} removed, {} added", batch.removed.len(), batch.added.len());
             }
@@ -446,7 +446,7 @@ fn main() -> Result<()> {
             let http = app::listen(&bind, http_port.unwrap_or(cfg.http_server_port))?;
             let etp = app::listen(&bind, etp_port.unwrap_or(cfg.etp_server_port))?;
             let index = Arc::new(open_index(from_index, roots, &cfg)?);
-            let live = app::follow_changes(&index, &cfg, || ()).map_err(|e| eprintln!("live updates unavailable: {e:#}")).ok();
+            let live = app::follow_changes(&index, &cfg, |_| ()).map_err(|e| eprintln!("live updates unavailable: {e:#}")).ok();
             if let Err(e) = app::serve_pipe(&index, || true, |_| None) {
                 eprintln!("named pipe unavailable: {e:#}");
             }

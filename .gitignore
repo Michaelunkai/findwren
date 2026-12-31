@@ -1,3 +1,2 @@
 /target
-*.evi
-test-index.json
+/bin

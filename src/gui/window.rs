@@ -4,7 +4,7 @@ use super::keys::*;
 use super::{App, WM_INDEX_CHANGED, WM_INDEX_READY, app, icon, instance, message, options, text};
 use crate::api::{self, Request, group_digits};
 use crate::config::{Column, Config};
-use crate::index::{FileEntry, SortKey};
+use crate::index::{Delta, FileEntry, SortKey};
 use crate::shell::{self, MenuChoice, wide};
 use crate::watcher::ChangeBatch;
 use anyhow::Result;
@@ -37,11 +37,13 @@ const SORTS: [SortKey; 8] = [
     SortKey::Accessed,
 ];
 
-struct Job {
-    number: u64,
-    request: Request,
-    /// Same search on a changed index: keep selection and scroll position.
-    refresh: bool,
+pub enum Job {
+    Search { number: u64, request: Request },
+    /// Bring the last result up to date, keeping selection and scroll position.
+    Refresh { number: u64 },
+    Changed(Arc<Delta>),
+    /// The window is gone.
+    Stop,
 }
 
 struct Found {
@@ -147,6 +149,7 @@ pub fn create(search: Option<&str>) -> Result<()> {
 
         let (jobs, rx) = channel();
         let target = hwnd.0 as isize;
+        app().workers.lock().unwrap().push(Sender::clone(&jobs));
         std::thread::spawn(move || search_worker(rx, target, app()));
         let window = Box::new(Window {
             hwnd,
@@ -223,19 +226,51 @@ fn window_of(hwnd: HWND) -> Option<&'static Window> {
 }
 
 fn search_worker(jobs: Receiver<Job>, target: isize, app: &'static App) {
-    while let Ok(mut job) = jobs.recv() {
+    // The last complete result and the changes since.
+    let mut last: Option<(Request, Vec<Arc<FileEntry>>)> = None;
+    let mut deltas: Vec<Arc<Delta>> = Vec::new();
+    while let Ok(first) = jobs.recv() {
+        let mut wanted: Option<(u64, Option<Request>)> = None;
         // Only the latest search matters.
-        while let Ok(newer) = jobs.try_recv() {
-            let refresh = job.refresh && newer.refresh;
-            job = Job { refresh, ..newer };
+        for job in std::iter::once(first).chain(jobs.try_iter()) {
+            match job {
+                Job::Changed(d) => deltas.push(d),
+                Job::Stop => return,
+                Job::Search { number, request } => wanted = Some((number, Some(request))),
+                Job::Refresh { number } => wanted = Some((number, wanted.and_then(|w| w.1))),
+            }
         }
+        // Changes nobody has asked about yet; a new search is cheaper by then.
+        if deltas.iter().map(|d| d.added.len() + d.removed.len()).sum::<usize>() > 50_000 {
+            last = None;
+            deltas.clear();
+        }
+        let Some((number, request)) = wanted else { continue };
         if !app.ready.load(Ordering::Acquire) {
             continue; // WM_INDEX_READY repeats the search
         }
-        let rows = api::find(&app.index, &job.request).map(|(_, r)| r).map_err(|e| e.to_string());
-        let found = Box::into_raw(Box::new(Found { number: job.number, refresh: job.refresh, rows }));
-        let hwnd = HWND(target as *mut _);
-        if unsafe { PostMessageW(Some(hwnd), WM_FOUND, WPARAM(0), LPARAM(found as isize)) }.is_err() {
+        let refresh = request.is_none();
+        let known = last.take();
+        let updated = match (&request, &known) {
+            (None, Some((r, rows))) => api::update(rows, r, &deltas),
+            _ => None,
+        };
+        let Some(request) = request.or(known.map(|k| k.0)) else {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(target as *mut _)), WM_INDEX_READY, WPARAM(0), LPARAM(0));
+            }
+            continue;
+        };
+        deltas.clear();
+        let rows = match updated {
+            Some(rows) => Ok(rows),
+            None => api::find(&app.index, &request).map(|(_, r)| r).map_err(|e| e.to_string()),
+        };
+        if let Ok(rows) = &rows {
+            last = Some((request, rows.clone()));
+        }
+        let found = Box::into_raw(Box::new(Found { number, refresh, rows }));
+        if unsafe { PostMessageW(Some(HWND(target as *mut _)), WM_FOUND, WPARAM(0), LPARAM(found as isize)) }.is_err() {
             drop(unsafe { Box::from_raw(found) });
         }
     }
@@ -260,6 +295,10 @@ impl Window {
             set_text(self.hwnd, &title);
         }
         self.number.set(self.number.get() + 1);
+        if refresh {
+            let _ = self.jobs.send(Job::Refresh { number: self.number.get() });
+            return;
+        }
         let request = Request {
             search,
             count: usize::MAX,
@@ -271,7 +310,7 @@ impl Window {
             ascending: cfg.sort_ascending,
             ..Default::default()
         };
-        let _ = self.jobs.send(Job { number: self.number.get(), request, refresh });
+        let _ = self.jobs.send(Job::Search { number: self.number.get(), request });
         if !app().ready.load(Ordering::Acquire) {
             self.set_status("Loading index...");
         }
@@ -680,7 +719,8 @@ impl Window {
     /// Show the effect of our own file operation without waiting for the watcher.
     fn files_changed(&self, removed: Vec<String>, added: Vec<String>) {
         // Paths that still exist (a cancelled delete) are kept by listing them as added.
-        app().index.apply_batch(&ChangeBatch { removed: vec![], added: [removed, added].concat(), rescan: false });
+        let delta = app().index.apply_batch(&ChangeBatch { removed: vec![], added: [removed, added].concat(), rescan: false });
+        app().index_changed(delta);
         self.submit(true);
     }
 
@@ -699,7 +739,7 @@ impl Window {
         }
         match std::fs::rename(&*f.path, &to) {
             Ok(()) => {
-                app().index.apply_changes(&[f.path.to_string()], vec![]);
+                app().index_changed(app().index.apply_changes(&[f.path.to_string()], vec![]));
                 self.files_changed(vec![], vec![to]);
             }
             Err(e) => message(Some(self.hwnd), &format!("Cannot rename {}: {e}", f.path)),
@@ -1085,6 +1125,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         },
         WM_DESTROY => {
             w.save_layout();
+            let _ = w.jobs.send(Job::Stop);
             let left = {
                 let mut all = app().windows.lock().unwrap();
                 all.retain(|&h| h != hwnd.0 as isize);

@@ -3,7 +3,7 @@
 
 use crate::api::{self, Request};
 use crate::config::Config;
-use crate::index::FileIndex;
+use crate::index::{Delta, FileIndex};
 use crate::watcher::{ChangeBatch, LiveUpdates};
 use crate::{etp, http, pipe};
 use anyhow::{Context, Result};
@@ -50,7 +50,7 @@ pub fn store_index(index: &FileIndex, cfg: &mut Config) -> Result<()> {
 
 /// Apply file system changes until the result is dropped; `changed` runs after
 /// each batch that altered the index.
-pub fn follow_changes(index: &Arc<FileIndex>, cfg: &Config, changed: impl Fn() + Send + Sync + 'static) -> Result<LiveUpdates> {
+pub fn follow_changes(index: &Arc<FileIndex>, cfg: &Config, changed: impl Fn(Delta) + Send + Sync + 'static) -> Result<LiveUpdates> {
     let target = Arc::clone(index);
     // Our own files change whenever they are saved.
     let own: Vec<String> = [cfg.index_file.clone(), cfg.index_file.with_extension("tmp")]
@@ -59,8 +59,9 @@ pub fn follow_changes(index: &Arc<FileIndex>, cfg: &Config, changed: impl Fn() +
         .collect();
     let apply = move |mut b: ChangeBatch| {
         b.added.retain(|p| !own.contains(&p.to_lowercase()));
-        if target.apply_batch(&b) {
-            changed();
+        let delta = target.apply_batch(&b);
+        if !delta.is_empty() {
+            changed(delta);
         }
     };
     LiveUpdates::start(index, cfg.use_mft, Arc::new(apply))
