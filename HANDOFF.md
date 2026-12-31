@@ -35,9 +35,9 @@ Do not switch toolchains or add `.cargo/config.toml`. To keep this folder small,
 - Settings: `%APPDATA%\Findwren\Findwren.ini`
 - Index: `%LOCALAPPDATA%\Findwren\Findwren.db`
 
-Database version 4, little endian: magic `FWRN`, version `u32`, count, build time (Unix seconds) and build duration (ms) as `u64`. Then per entry, sorted by path, as LEB128 numbers: length of the prefix shared with the path before, length of the rest, the rest (UTF-8), `size << 1 | is_file`, modified, created and accessed as zigzag differences to modified, attributes, depth.
+Database version 4, little endian: magic `FWRN`, version `u32`, count, the time (Unix seconds) up to which the index is current and the build duration (ms) as `u64`. Then per entry, sorted by path, as LEB128 numbers: length of the prefix shared with the path before, length of the rest, the rest (UTF-8), `size << 1 | is_file`, modified, created and accessed as zigzag differences to modified, attributes, depth.
 
-The database holds no journal position. After loading, journal records newer than the build time are replayed.
+The database holds no journal position. After loading, journal records newer than the stored time are replayed. When the oldest journal record is not older than that time, Windows has dropped changes and the drive is indexed again. Folders and drives without a journal are compared with the disk after loading.
 
 ## Constants
 

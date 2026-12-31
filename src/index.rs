@@ -191,6 +191,8 @@ pub struct FileIndex {
     version: AtomicU64,
     /// Directory trees of the MFT-indexed volumes, for the journal watcher.
     volumes: Mutex<Vec<DirTree>>,
+    /// Up to when (Unix seconds) each volume's journal has been applied.
+    applied: Mutex<HashMap<char, u64>>,
     order: Mutex<Option<(u64, SortKey, Arc<Vec<u32>>)>>,
 }
 
@@ -218,6 +220,8 @@ struct IndexInner {
     roots: Vec<PathBuf>,
     exclude: Vec<String>,
     use_mft: bool,
+    /// Loaded from a file: changes since then are still to be found.
+    stored: bool,
 }
 
 impl FileIndex {
@@ -230,9 +234,11 @@ impl FileIndex {
                 roots: Vec::new(),
                 exclude: Vec::new(),
                 use_mft: true,
+                stored: false,
             }),
             version: AtomicU64::new(0),
             volumes: Mutex::new(Vec::new()),
+            applied: Mutex::default(),
             order: Mutex::new(None),
         }
     }
@@ -351,6 +357,9 @@ impl FileIndex {
             let rebuilt = !roots.is_empty() && self.build(&roots, &exclude).is_ok();
             return Delta { rebuilt, ..Default::default() };
         }
+        if !batch.refresh.is_empty() {
+            return self.refresh(&batch.refresh);
+        }
         let exclude = lower_excludes(&self.inner.read().unwrap().exclude);
         let (mut removed, mut added) = (Vec::new(), Vec::new());
         let mut done: HashSet<&str> = HashSet::new();
@@ -410,6 +419,45 @@ impl FileIndex {
             .filter(|t| !ancestors(t).any(|a| tops.contains(a)))
             .map(|t| if t.ends_with(':') { PathBuf::from(format!("{t}\\")) } else { PathBuf::from(t) })
             .collect()
+    }
+
+    /// Was this index read from a file and not built since?
+    pub fn is_stored(&self) -> bool {
+        self.inner.read().unwrap().stored
+    }
+
+    /// Following these volumes starts now; the index is as old as it says.
+    pub fn reset_applied(&self, letters: &[char]) {
+        let at = self.stats().indexed_at;
+        *self.applied.lock().unwrap() = letters.iter().map(|l| (*l, at)).collect();
+    }
+
+    /// Every change on the volume up to `time` (Unix seconds) is in the index.
+    pub fn note_applied(&self, letter: char, time: u64) {
+        self.applied.lock().unwrap().insert(letter, time);
+    }
+
+    /// Compare folders with the disk again, without touching anything else.
+    fn refresh(&self, folders: &[PathBuf]) -> Delta {
+        let exclude = lower_excludes(&self.inner.read().unwrap().exclude);
+        let mut delta = Delta::default();
+        for root in folders.iter().map(|f| normalize_root(f)) {
+            // A drive that is not connected keeps its entries.
+            if !Path::new(&format!("{root}\\")).is_dir() {
+                continue;
+            }
+            let found = scan_root(&root, depth_of(&root), &exclude);
+            let there: HashSet<&str> = found.iter().map(|e| &*e.path).collect();
+            let below = format!("{root}\\");
+            let gone: Vec<String> = self.with_entries(|entries| {
+                let gone = entries.iter().filter(|e| e.path.starts_with(&below) && !there.contains(&*e.path));
+                gone.map(|e| e.path.to_string()).collect()
+            });
+            let d = self.apply_changes(&gone, found);
+            delta.removed.extend(d.removed);
+            delta.added.extend(d.added);
+        }
+        delta
     }
 
     /// Hand the directory trees to the journal watcher.
@@ -480,6 +528,7 @@ impl FileIndex {
             let mut inner = self.inner.write().unwrap();
             inner.roots = roots.to_vec();
             inner.exclude = exclude.to_vec();
+            inner.stored = false;
             inner.by_path = HashMap::with_capacity(all.len());
             for (i, e) in all.iter().enumerate() {
                 inner.by_path.insert(Arc::clone(&e.path), i);
@@ -512,7 +561,9 @@ impl FileIndex {
         w.write_all(&DB_MAGIC.to_le_bytes())?;
         w.write_all(&DB_VERSION.to_le_bytes())?;
         w.write_all(&(inner.entries.len() as u64).to_le_bytes())?;
-        w.write_all(&inner.stats.indexed_at.to_le_bytes())?;
+        // Live updates carried the index further than the time it was built.
+        let applied = self.applied.lock().unwrap().values().min().copied().unwrap_or(0);
+        w.write_all(&inner.stats.indexed_at.max(applied).to_le_bytes())?;
         w.write_all(&inner.stats.index_duration_ms.to_le_bytes())?;
 
         let mut sorted: Vec<&FileEntry> = inner.entries.iter().map(|e| &**e).collect();
@@ -568,6 +619,7 @@ impl FileIndex {
             roots: Vec::new(),
             exclude: Vec::new(),
             use_mft: true,
+            stored: true,
         };
         let mut current: Vec<u8> = Vec::new();
         for i in 0..count {
@@ -602,6 +654,7 @@ impl FileIndex {
             inner: RwLock::new(inner),
             version: AtomicU64::new(1),
             volumes: Mutex::new(Vec::new()),
+            applied: Mutex::default(),
             order: Mutex::new(None),
         })
     }
@@ -619,7 +672,7 @@ impl FileIndex {
 
 // ------------------------------------------------------------------ helpers
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1142,6 +1195,25 @@ mod tests {
         assert_eq!(bytes[32..38], *b"\0\x04C:\\x", "first entry: nothing shared, four bytes");
         std::fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
         assert!(FileIndex::load(&path).is_err(), "cut short");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stored_index_notes_how_far_the_journal_was_applied() {
+        let path = std::env::temp_dir().join(format!("findwren-applied-{}.db", std::process::id()));
+        let idx = FileIndex::new();
+        let saved = || {
+            idx.save(&path).unwrap();
+            FileIndex::load(&path).unwrap().stats().indexed_at
+        };
+        assert!(!idx.is_stored());
+        assert_eq!(saved(), 0);
+        idx.reset_applied(&['C', 'F']);
+        idx.note_applied('C', 900);
+        assert_eq!(saved(), 0, "F: is not that far yet");
+        idx.note_applied('F', 700);
+        assert_eq!(saved(), 700, "the volume furthest behind counts");
+        assert!(FileIndex::load(&path).unwrap().is_stored());
         std::fs::remove_file(&path).unwrap();
     }
 

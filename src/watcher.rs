@@ -1,9 +1,9 @@
 //! Live index updates: the NTFS change journal for volumes we may open,
 //! `ReadDirectoryChangesW` (via `notify`) for everything else.
 
-use crate::index::{FILETIME_TO_UNIX_EPOCH, FileIndex};
+use crate::index::{FILETIME_TO_UNIX_EPOCH, FileIndex, now_unix};
 use crate::ntfs::{self, DirTree, UsnRecord};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ pub struct ChangeBatch {
     pub seen: HashMap<String, (char, u64, u32)>,
     /// Changes were lost; the roots must be indexed again.
     pub rescan: bool,
+    /// Folders to compare with the disk again.
+    pub refresh: Vec<PathBuf>,
 }
 
 type Callback = Arc<dyn Fn(ChangeBatch) + Send + Sync>;
@@ -44,6 +46,7 @@ impl LiveUpdates {
         let mut trees = index.take_volumes();
         let mut folders: Vec<PathBuf> = Vec::new();
         let mut journaled = Vec::new();
+        let mut following = Vec::new();
         for root in index.top_folders() {
             let letter = ntfs::volume_letter(&root.to_string_lossy()).filter(|&l| use_mft && ntfs::is_ntfs(l));
             let fresh = letter.and_then(|l| trees.iter().position(|t| t.letter == l)).map(|i| trees.swap_remove(i));
@@ -65,13 +68,21 @@ impl LiveUpdates {
             match tree {
                 Some(tree) => {
                     journaled.push(tree.letter);
-                    let (index, cb, stop) = (Arc::clone(index), Arc::clone(&callback), Arc::clone(&stop));
-                    std::thread::spawn(move || follow_journal(tree, since, &index, &cb, &stop));
+                    following.push((tree, since));
                 }
                 None => folders.push(root),
             }
         }
-        let _folders = if folders.is_empty() { None } else { Some(FileWatcher::new(&folders, callback)?) };
+        index.reset_applied(&journaled);
+        for (tree, since) in following {
+            let (index, cb, stop) = (Arc::clone(index), Arc::clone(&callback), Arc::clone(&stop));
+            std::thread::spawn(move || follow_journal(tree, since, &index, &cb, &stop));
+        }
+        let _folders = if folders.is_empty() { None } else { Some(FileWatcher::new(&folders, Arc::clone(&callback))?) };
+        if index.is_stored() && !folders.is_empty() {
+            // Nothing recorded what happened there since the index was stored.
+            std::thread::spawn(move || callback(ChangeBatch { refresh: folders, ..Default::default() }));
+        }
         Ok(Self { stop, _folders, journaled })
     }
 }
@@ -82,20 +93,36 @@ impl Drop for LiveUpdates {
     }
 }
 
+/// Does the journal still hold everything since `since`? Only when its oldest
+/// record is older; Windows drops old records without notice.
+fn reaches_back(oldest: Option<u64>, since: u64) -> bool {
+    oldest.is_some_and(|t| t < since)
+}
+
 fn follow_journal(mut tree: DirTree, since: u64, index: &FileIndex, callback: &Callback, stop: &AtomicBool) {
     let letter = tree.letter;
+    // Only an index loaded from disk has something to catch up with.
+    let mut catching_up = since > 0;
     while !stop.load(Ordering::Relaxed) {
         let mut records = Vec::new();
+        let (started, mut drained) = (now_unix(), false);
         let read = ntfs::Volume::open(letter).and_then(|vol| {
             // Drain everything pending on one handle.
             loop {
                 let from = tree.journal.next_usn;
+                let mut oldest = None;
                 tree.journal.next_usn = vol.read_journal(tree.journal.id, from, |r| {
+                    oldest.get_or_insert(r.timestamp);
                     if r.timestamp >= since {
                         records.push(r);
                     }
                 })?;
-                if tree.journal.next_usn == from || records.len() > 50_000 {
+                if std::mem::take(&mut catching_up) && !reaches_back(oldest, since) {
+                    records.clear();
+                    bail!("it does not reach back to the stored index");
+                }
+                drained = tree.journal.next_usn == from;
+                if drained || records.len() > 50_000 {
                     return Ok(());
                 }
             }
@@ -103,6 +130,9 @@ fn follow_journal(mut tree: DirTree, since: u64, index: &FileIndex, callback: &C
         let batch = records_to_batch(&mut tree, &records);
         if !batch.added.is_empty() || !batch.removed.is_empty() {
             callback(batch);
+        }
+        if drained {
+            index.note_applied(letter, started);
         }
         if let Err(e) = read {
             // Journal wrapped, deleted or recreated: start over.
@@ -168,7 +198,10 @@ impl FileWatcher {
         )?;
 
         for path in paths {
-            watcher.watch(path.as_ref(), RecursiveMode::Recursive)?;
+            // One missing folder must not stop the others.
+            if let Err(e) = watcher.watch(path.as_ref(), RecursiveMode::Recursive) {
+                eprintln!("{}: no live updates: {e}", path.as_ref().display());
+            }
         }
 
         // drain thread with debounce
@@ -216,6 +249,47 @@ impl FileWatcher {
 mod tests {
     use super::*;
     use crate::ntfs::{JournalInfo, tests::usn_v2};
+
+    #[test]
+    fn a_wrapped_journal_does_not_reach_back() {
+        assert!(reaches_back(Some(99), 100));
+        assert!(!reaches_back(Some(100), 100), "older records may be gone");
+        assert!(!reaches_back(None, 100), "an empty journal proves nothing");
+    }
+
+    #[test]
+    fn a_stored_folder_index_catches_up() {
+        let dir = std::env::temp_dir().join(format!("findwren-catch-up-{}", std::process::id()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(data.join("old")).unwrap();
+        for f in ["stays.txt", "goes.txt", "old\\x.txt"] {
+            std::fs::write(data.join(f), b"1").unwrap();
+        }
+        let built = FileIndex::new();
+        built.set_use_mft(false);
+        built.build(&[data.clone()], &[]).unwrap();
+        built.save(&dir.join("i.db")).unwrap();
+
+        // Changes while no program was running.
+        std::fs::remove_file(data.join("goes.txt")).unwrap();
+        std::fs::remove_dir_all(data.join("old")).unwrap();
+        std::fs::create_dir(data.join("new")).unwrap();
+        std::fs::write(data.join("new\\y.txt"), b"1").unwrap();
+        std::fs::write(data.join("stays.txt"), b"longer").unwrap();
+
+        let index = Arc::new(FileIndex::new());
+        index.adopt(FileIndex::load(&dir.join("i.db")).unwrap(), vec![data.clone(), dir.join("offline")], vec![]);
+        let target = Arc::clone(&index);
+        let _live = LiveUpdates::start(&index, false, Arc::new(move |b| drop(target.apply_batch(&b))));
+        let has = |p: &str| index.get(&data.join(p).to_string_lossy()).map(|e| e.size);
+        let done = || (has("new\\y.txt"), has("stays.txt"), has("goes.txt"), has("old"), has("old\\x.txt")) == (Some(1), Some(6), None, None, None);
+        let start = std::time::Instant::now();
+        while !done() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn journal_records_become_paths() {
