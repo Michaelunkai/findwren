@@ -555,18 +555,27 @@ impl FileIndex {
     /// shared with the entry before, the rest of the path, and the metadata, all
     /// numbers as LEB128. Entries are sorted by path, so little is repeated.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let inner = self.inner.read().unwrap();
         let file = File::create(path).context("Failed to create index file")?;
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+        self.write(std::io::BufWriter::with_capacity(1 << 20, file))
+    }
+
+    fn write(&self, mut w: impl Write) -> Result<()> {
+        // Live updates carried the index further than the time it was built.
+        // Read this first: the entries may be newer than it says, never older.
+        let applied = self.applied.lock().unwrap().values().min().copied().unwrap_or(0);
+        // A busy disk must not hold up searches: copy the entries (pointers
+        // only) and let go of the index before anything is written.
+        let (entries, stats) = {
+            let inner = self.inner.read().unwrap();
+            (inner.entries.clone(), inner.stats.clone())
+        };
         w.write_all(&DB_MAGIC.to_le_bytes())?;
         w.write_all(&DB_VERSION.to_le_bytes())?;
-        w.write_all(&(inner.entries.len() as u64).to_le_bytes())?;
-        // Live updates carried the index further than the time it was built.
-        let applied = self.applied.lock().unwrap().values().min().copied().unwrap_or(0);
-        w.write_all(&inner.stats.indexed_at.max(applied).to_le_bytes())?;
-        w.write_all(&inner.stats.index_duration_ms.to_le_bytes())?;
+        w.write_all(&(entries.len() as u64).to_le_bytes())?;
+        w.write_all(&stats.indexed_at.max(applied).to_le_bytes())?;
+        w.write_all(&stats.index_duration_ms.to_le_bytes())?;
 
-        let mut sorted: Vec<&FileEntry> = inner.entries.iter().map(|e| &**e).collect();
+        let mut sorted: Vec<&FileEntry> = entries.iter().map(|e| &**e).collect();
         sorted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut last = "";
         let mut b = Vec::with_capacity(512);
@@ -1196,6 +1205,32 @@ mod tests {
         std::fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
         assert!(FileIndex::load(&path).is_err(), "cut short");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn storing_does_not_hold_up_searches_or_changes() {
+        /// A disk so slow that a change and a search come before each write ends.
+        struct SlowDisk(Arc<FileIndex>, u64);
+        impl Write for SlowDisk {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                let (index, n) = (Arc::clone(&self.0), self.1);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    index.upsert(entry(&format!("C:\\new {n}.txt"), true, n));
+                    let _ = tx.send(index.len());
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the index is locked while it is written");
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let idx = Arc::new(FileIndex::new());
+        idx.upsert(entry("C:\\a.txt", true, 1));
+        idx.write(SlowDisk(Arc::clone(&idx), 0)).unwrap();
+        assert!(idx.len() > 2);
     }
 
     #[test]
