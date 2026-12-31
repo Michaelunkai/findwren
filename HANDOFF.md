@@ -73,6 +73,7 @@ Deliberate differences: `fw -n` prints names only (es.exe: result limit), `path=
 ## Pitfalls
 
 - The window must not run elevated: Explorer refuses files dragged out of an elevated process. Hence the helper. Volume handles are pooled (`LENT`), as calls on one handle run one after the other.
+- Program code is loaded on first use. On a drive that stalls (USB, virtual disks) the window froze for seconds in the first search, so `preload` reads the program at the start.
 - Without elevation some folders cannot be looked into. `ChangeBatch::seen` keeps the file reference, so their changes are read from the MFT record.
 - Journal records can be outdated. `apply_batch` checks deletions on disk too; otherwise replay after a start empties folders that were deleted and created again.
 - Restoring a selection costs one call per row. Beyond `MAX_RESELECT` rows live updates wait, or select-all is used.

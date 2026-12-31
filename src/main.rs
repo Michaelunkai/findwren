@@ -6,6 +6,8 @@ use findwren::gui::{self, Launch};
 use findwren::{helper, pipe, shell};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::{PCWSTR, w};
 
@@ -30,6 +32,31 @@ fn parse(args: &[String]) -> (Launch, Option<PathBuf>) {
         }
     }
     (l, config)
+}
+
+/// Read the whole program into memory; returns the number of bytes. Windows
+/// loads program code when it is first used, so a program on a busy drive would
+/// freeze in the middle of the first search or menu.
+fn preload() -> usize {
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return 0 };
+    let base = module.0 as usize;
+    let (mut at, mut read) = (base, 0);
+    loop {
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        let n = unsafe { VirtualQuery(Some(at as *const _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 || m.AllocationBase as usize != base {
+            return read;
+        }
+        let end = m.BaseAddress as usize + m.RegionSize;
+        if m.State == MEM_COMMIT && (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)).0 == 0 {
+            // One byte per page is enough; volatile, or it would be left out.
+            (at..end).step_by(4096).for_each(|page| unsafe {
+                (page as *const u8).read_volatile();
+            });
+            read += end - at;
+        }
+        at = end;
+    }
 }
 
 fn run() -> anyhow::Result<()> {
@@ -58,6 +85,7 @@ fn run() -> anyhow::Result<()> {
         Some(p) => Config::load(p)?,
         None => Config::load_or_import()?,
     };
+    std::thread::spawn(preload);
     gui::run(cfg, config.unwrap_or_else(Config::default_path), launch)
 }
 
@@ -72,6 +100,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preload_covers_the_program() {
+        let size = std::fs::metadata(std::env::current_exe().unwrap()).unwrap().len();
+        assert!(preload() > 100_000 && preload() < 4 * size as usize, "{} of {size}", preload());
+    }
 
     #[test]
     fn launch_options() {
