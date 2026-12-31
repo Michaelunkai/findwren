@@ -26,7 +26,7 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\everything-rs";
+pub const PIPE_NAME: &str = r"\\.\pipe\findwren";
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
 const PIPE_TYPE_MESSAGE: u32 = 4;
 const PIPE_READMODE_MESSAGE: u32 = 2;
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn constants_match_spec() {
-        assert_eq!(PIPE_NAME, "\\\\.\\pipe\\everything-rs");
+        assert_eq!(PIPE_NAME, "\\\\.\\pipe\\findwren");
         assert_eq!(
             (PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, PIPE_READMODE_MESSAGE, PIPE_WAIT, PIPE_UNLIMITED_INSTANCES),
             (3, 4, 2, 0, 255)
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn messages_round_trip_beyond_one_buffer() {
-        let name = format!(r"\\.\pipe\everything-rs-test-{}", std::process::id());
+        let name = format!(r"\\.\pipe\findwren-test-{}", std::process::id());
         assert!(ask(&name, &json!({})).unwrap().is_none(), "no server yet");
         serve(
             &name,

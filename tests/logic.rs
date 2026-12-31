@@ -5,7 +5,7 @@
 use std::process::Command;
 
 fn exe() -> &'static str {
-    env!("CARGO_BIN_EXE_everything-rs")
+    env!("CARGO_BIN_EXE_fw")
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn help_and_version_work() {
         .expect("spawn");
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.starts_with("everything-rs 1."), "version output: {s}");
+    assert!(s.starts_with("fw 2."), "version output: {s}");
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn stats_reports_index_statistics() {
 fn search_finds_indexed_files() {
     // Build an index of the project dir into a temp file, then search it.
     let manifest = env!("CARGO_MANIFEST_DIR");
-    let idx = std::env::temp_dir().join("everything-rs-logic-test.evi");
+    let idx = std::env::temp_dir().join("findwren-logic-test.db");
     let build = Command::new(exe())
         .args(["index", manifest, "-o"])
         .arg(&idx)
@@ -64,13 +64,13 @@ fn search_finds_indexed_files() {
 }
 #[test]
 fn es_flags_select_columns_and_order() {
-    let dir = std::env::temp_dir().join(format!("evrs-flags-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("findwren-flags-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     for (name, size) in [("zebra One.txt", 5), ("Zebra.txt", 9), ("sub\\zebras.txt", 7)] {
         std::fs::write(dir.join(name), vec![b'x'; size]).unwrap();
     }
-    let idx = dir.join("i.evi");
-    let ini = dir.join("Everything.ini");
+    let idx = dir.join("i.db");
+    let ini = dir.join("Findwren.ini");
     let run = |args: &[&str]| {
         let out = Command::new(exe()).arg("--config").arg(&ini).args(args).output().expect("spawn");
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));

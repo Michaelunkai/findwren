@@ -120,8 +120,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
-name = "everything-rs"
-version = "1.0.0"
+name = "findwren"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",

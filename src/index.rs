@@ -1,6 +1,6 @@
 //! File index: storage, NTFS enumeration, USN journal, binary persistence.
 //!
-//! Mirrors Everything's design:
+//! Design:
 //!  * whole NTFS volumes are enumerated straight from the MFT (`ntfs.rs`)
 //!  * everything else is walked with `FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`
 //!  * a compact on-disk database with a fixed header + packed records
@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows::Win32::Storage::FileSystem::{
@@ -42,66 +42,99 @@ pub const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
 /// 100ns ticks between the Windows epoch (1601-01-01) and the Unix epoch.
 pub const FILETIME_TO_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
-pub const DB_MAGIC: u32 = 0x45565254; // "EVRT"
-pub const DB_VERSION: u32 = 3;
+pub const DB_MAGIC: u32 = 0x4E52_5746; // "FWRN"
+pub const DB_VERSION: u32 = 4;
 
 // ------------------------------------------------------------------ types
 
-/// One indexed file or folder. Everything stores both files and folders.
+/// One indexed file or folder. Name, extension and parent are parts of the
+/// path, which the index's lookup table shares, so each path is stored once.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "Fields", into = "Fields")]
 pub struct FileEntry {
-    pub path: String,
-    pub name: String,
-    pub extension: String,
+    pub path: Arc<str>,
+    name_at: u32,
     pub size: u64,
-    /// Windows FILETIME (100ns ticks since 1601-01-01). 0 == unknown.
+    /// Unix seconds; 0 == unknown.
     pub created: u64,
     pub modified: u64,
     pub accessed: u64,
     pub attributes: u32,
     pub is_file: bool,
     pub depth: u32,
-    /// Parent folder path, cached so `parent:` needs no string surgery.
-    pub parent: String,
+}
+
+/// JSON form of an entry.
+#[derive(Serialize, Deserialize)]
+struct Fields {
+    path: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    extension: String,
+    size: u64,
+    created: u64,
+    modified: u64,
+    accessed: u64,
+    attributes: u32,
+    is_file: bool,
+    depth: u32,
+    #[serde(default)]
+    parent: String,
+}
+
+impl From<Fields> for FileEntry {
+    fn from(f: Fields) -> Self {
+        Self {
+            size: f.size,
+            created: f.created,
+            modified: f.modified,
+            accessed: f.accessed,
+            attributes: f.attributes,
+            ..Self::new(f.path, f.is_file, f.depth)
+        }
+    }
+}
+
+impl From<FileEntry> for Fields {
+    fn from(e: FileEntry) -> Self {
+        Self {
+            path: e.path.to_string(),
+            name: e.name().into(),
+            extension: e.extension().to_lowercase(),
+            size: e.size,
+            created: e.created,
+            modified: e.modified,
+            accessed: e.accessed,
+            attributes: e.attributes,
+            is_file: e.is_file,
+            depth: e.depth,
+            parent: e.parent().into(),
+        }
+    }
 }
 
 impl FileEntry {
-    pub fn new(path: String, is_file: bool, depth: u32) -> Self {
-        let (name, extension) = split_name(&path);
-        let parent = parent_of(&path);
-        Self {
-            path,
-            name,
-            extension,
-            size: 0,
-            created: 0,
-            modified: 0,
-            accessed: 0,
-            attributes: 0,
-            is_file,
-            depth,
-            parent,
+    pub fn new(path: impl Into<Arc<str>>, is_file: bool, depth: u32) -> Self {
+        let path = path.into();
+        let name_at = path.rfind(['\\', '/']).map_or(0, |i| i + 1) as u32;
+        Self { path, name_at, size: 0, created: 0, modified: 0, accessed: 0, attributes: 0, is_file, depth }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.path[self.name_at as usize..]
+    }
+
+    /// As written in the name, without the dot.
+    pub fn extension(&self) -> &str {
+        match self.name().rfind('.') {
+            Some(i) => &self.name()[i + 1..],
+            None => "",
         }
     }
 
-    /// Lowercased name, used for case-insensitive matching.
-    pub fn name_lower(&self) -> String {
-        self.name.to_lowercase()
-    }
-
-    pub fn stem(&self) -> &str {
-        match self.name.rfind('.') {
-            Some(i) if i > 0 => &self.name[..i],
-            _ => &self.name,
-        }
-    }
-
-    /// Everything shows folders with no size; files show byte counts.
-    pub fn size_display(&self) -> String {
-        if !self.is_file {
-            return String::new();
-        }
-        format_size(self.size)
+    pub fn parent(&self) -> &str {
+        parent_of(&self.path)
     }
 }
 
@@ -116,7 +149,7 @@ pub struct IndexStats {
     pub method: String,
 }
 
-/// Sort keys Everything exposes in the result list.
+/// Sort keys of the result list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortKey {
     Name,
@@ -157,17 +190,15 @@ pub struct FileIndex {
     version: AtomicU64,
     /// Directory trees of the MFT-indexed volumes, for the journal watcher.
     volumes: Mutex<Vec<DirTree>>,
+    order: Mutex<Option<(u64, SortKey, Arc<Vec<u32>>)>>,
 }
 
 struct IndexInner {
-    entries: Vec<FileEntry>,
+    /// Shared, so result lists stay valid while the index changes.
+    entries: Vec<Arc<FileEntry>>,
     /// path -> index position. Kept in sync with `entries`.
-    by_path: HashMap<String, usize>,
-    /// (name_lower, size) -> count, maintained incrementally for `dupe:`.
-    dupe_counts: HashMap<(String, u64), u32>,
+    by_path: HashMap<Arc<str>, usize>,
     stats: IndexStats,
-    sort_key: SortKey,
-    sort_order: SortOrder,
     roots: Vec<PathBuf>,
     exclude: Vec<String>,
     use_mft: bool,
@@ -179,16 +210,14 @@ impl FileIndex {
             inner: RwLock::new(IndexInner {
                 entries: Vec::new(),
                 by_path: HashMap::new(),
-                dupe_counts: HashMap::new(),
                 stats: IndexStats::default(),
-                sort_key: SortKey::default(),
-                sort_order: SortOrder::default(),
                 roots: Vec::new(),
                 exclude: Vec::new(),
                 use_mft: true,
             }),
             version: AtomicU64::new(0),
             volumes: Mutex::new(Vec::new()),
+            order: Mutex::new(None),
         }
     }
 
@@ -208,12 +237,12 @@ impl FileIndex {
         self.inner.read().unwrap().stats.clone()
     }
 
-    pub fn entries(&self) -> Vec<FileEntry> {
+    pub fn entries(&self) -> Vec<Arc<FileEntry>> {
         self.inner.read().unwrap().entries.clone()
     }
 
     /// Read access without cloning every entry.
-    pub fn with_entries<T>(&self, f: impl FnOnce(&[FileEntry]) -> T) -> T {
+    pub fn with_entries<T>(&self, f: impl FnOnce(&[Arc<FileEntry>]) -> T) -> T {
         f(&self.inner.read().unwrap().entries)
     }
 
@@ -233,45 +262,35 @@ impl FileIndex {
         self.inner.read().unwrap().roots.clone()
     }
 
-    pub fn set_sort(&self, key: SortKey, order: SortOrder) {
-        let mut inner = self.inner.write().unwrap();
-        inner.sort_key = key;
-        inner.sort_order = order;
-        sort_entries(&mut inner.entries, key, order);
-        let inner = &mut *inner;
-        for (i, e) in inner.entries.iter().enumerate() {
-            inner.by_path.insert(e.path.clone(), i);
+    /// Entry positions in ascending order of `key`, cached until the index
+    /// changes. Call inside `with_entries`, which keeps it from changing.
+    pub fn order(&self, key: SortKey, entries: &[Arc<FileEntry>]) -> Arc<Vec<u32>> {
+        let version = self.version();
+        let mut cached = self.order.lock().unwrap();
+        if let Some((v, k, o)) = &*cached {
+            if (*v, *k) == (version, key) {
+                return Arc::clone(o);
+            }
         }
-    }
-
-    pub fn sort_config(&self) -> (SortKey, SortOrder) {
-        let inner = self.inner.read().unwrap();
-        (inner.sort_key, inner.sort_order)
+        let mut o: Vec<u32> = (0..entries.len() as u32).collect();
+        sort_positions(&mut o, entries, key);
+        let o = Arc::new(o);
+        *cached = Some((version, key, Arc::clone(&o)));
+        o
     }
 
     /// Look up an entry by exact path.
-    pub fn get(&self, path: &str) -> Option<FileEntry> {
+    pub fn get(&self, path: &str) -> Option<Arc<FileEntry>> {
         let inner = self.inner.read().unwrap();
         inner.by_path.get(path).map(|&i| inner.entries[i].clone())
-    }
-
-    /// Duplicate groups: (name_lower, size) -> count, only where count > 1.
-    pub fn dupe_counts(&self) -> HashMap<(String, u64), u32> {
-        self.inner
-            .read()
-            .unwrap()
-            .dupe_counts
-            .iter()
-            .filter(|(_, c)| **c > 1)
-            .map(|(k, v)| (k.clone(), *v))
-            .collect()
     }
 
     // ---------------------------------------------------------- mutation
 
     /// Insert or replace one entry. Returns true when the index changed.
     pub fn upsert(&self, entry: FileEntry) -> bool {
-        let changed = self.inner.write().unwrap().put(entry);
+        let mut inner = self.inner.write().unwrap();
+        let changed = inner.put(entry);
         if changed {
             self.version.fetch_add(1, Ordering::Release);
         }
@@ -288,17 +307,17 @@ impl FileIndex {
     pub fn apply_changes(&self, removed: &[String], added: Vec<FileEntry>) -> bool {
         let mut inner = self.inner.write().unwrap();
         let mut touched = false;
-        let mut folders: HashSet<String> = HashSet::new();
+        let mut folders: HashSet<Arc<str>> = HashSet::new();
         for p in removed {
             if let Some(e) = inner.take(p) {
                 touched = true;
                 if !e.is_file {
-                    folders.insert(e.path);
+                    folders.insert(e.path.clone());
                 }
             }
         }
         if !folders.is_empty() {
-            let inside: Vec<String> = inner
+            let inside: Vec<Arc<str>> = inner
                 .entries
                 .iter()
                 .filter(|e| ancestors(&e.path).any(|a| folders.contains(a)))
@@ -334,16 +353,16 @@ impl FileIndex {
                 continue;
             }
             match find_path(p) {
-                Some(raw) if !raw.is_junction() => {
+                Some(raw) => {
                     // A folder that was moved in arrives without events for its contents.
-                    let new_folder = raw.is_dir && self.get(p).is_none();
+                    let new_folder = raw.is_dir && !raw.is_junction() && self.get(p).is_none();
                     let e = raw.into_entry(depth_of(p));
                     if new_folder {
                         added.extend(scan_root(p, e.depth, &exclude));
                     }
                     added.push(e);
                 }
-                _ => removed.push(p.clone()),
+                None => removed.push(p.clone()),
             }
         }
         self.apply_changes(&removed, added)
@@ -359,8 +378,9 @@ impl FileIndex {
         let tops: HashSet<&str> = inner
             .entries
             .iter()
-            .map(|e| e.parent.as_str())
+            .map(|e| e.parent())
             .filter(|p| !p.is_empty() && !inner.by_path.contains_key(*p))
+            .chain(inner.entries.iter().filter(|e| e.parent().is_empty()).map(|e| &*e.path))
             .collect();
         tops.iter()
             .filter(|t| !ancestors(t).any(|a| tops.contains(a)))
@@ -382,7 +402,6 @@ impl FileIndex {
         let mut inner = self.inner.write().unwrap();
         inner.entries.clear();
         inner.by_path.clear();
-        inner.dupe_counts.clear();
         recompute_stats(&mut inner);
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -397,10 +416,14 @@ impl FileIndex {
         let use_mft = self.inner.read().unwrap().use_mft;
         let exclude_lower = lower_excludes(exclude);
 
+        let mut volumes: Vec<FileEntry> = Vec::new();
         let handles: Vec<_> = roots
             .iter()
             .map(|r| normalize_root(r))
             .map(|root| {
+                if ntfs::volume_letter(&root).is_some() {
+                    volumes.push(FileEntry::new(root.as_str(), false, 0));
+                }
                 let ex = exclude_lower.clone();
                 std::thread::spawn(move || {
                     if let Some(letter) = ntfs::volume_letter(&root).filter(|&l| use_mft && ntfs::is_ntfs(l)) {
@@ -414,7 +437,7 @@ impl FileIndex {
             })
             .collect();
 
-        let mut all: Vec<FileEntry> = Vec::new();
+        let mut all = volumes;
         let mut trees = Vec::new();
         let mut walked = false;
         for h in handles {
@@ -434,12 +457,10 @@ impl FileIndex {
             inner.roots = roots.to_vec();
             inner.exclude = exclude.to_vec();
             inner.by_path = HashMap::with_capacity(all.len());
-            inner.dupe_counts = HashMap::with_capacity(all.len());
             for (i, e) in all.iter().enumerate() {
-                inner.by_path.insert(e.path.clone(), i);
-                bump_dupe(&mut inner.dupe_counts, e, 1);
+                inner.by_path.insert(Arc::clone(&e.path), i);
             }
-            inner.entries = all;
+            inner.entries = all.into_iter().map(Arc::new).collect();
             recompute_stats(&mut inner);
             inner.stats.method = match (trees.is_empty(), walked) {
                 (false, false) => "MFT",
@@ -449,141 +470,127 @@ impl FileIndex {
             .into();
             inner.stats.indexed_at = now_unix();
             inner.stats.index_duration_ms = start.elapsed().as_millis() as u64;
+            self.version.fetch_add(1, Ordering::Release);
         }
         *self.volumes.lock().unwrap() = trees;
-        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     // ---------------------------------------------------------- persistence
 
-    /// Write the compact binary database.
+    /// Write the database: header, then per entry the length of the path prefix
+    /// shared with the entry before, the rest of the path, and the metadata, all
+    /// numbers as LEB128. Entries are sorted by path, so little is repeated.
     pub fn save(&self, path: &Path) -> Result<()> {
         let inner = self.inner.read().unwrap();
         let file = File::create(path).context("Failed to create index file")?;
-        let mut w = std::io::BufWriter::new(file);
-
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
         w.write_all(&DB_MAGIC.to_le_bytes())?;
         w.write_all(&DB_VERSION.to_le_bytes())?;
         w.write_all(&(inner.entries.len() as u64).to_le_bytes())?;
-        w.write_all(&inner.stats.total_size.to_le_bytes())?;
         w.write_all(&inner.stats.indexed_at.to_le_bytes())?;
         w.write_all(&inner.stats.index_duration_ms.to_le_bytes())?;
 
-        for e in &inner.entries {
-            write_str(&mut w, &e.path)?;
-            write_str(&mut w, &e.name)?;
-            write_str(&mut w, &e.extension)?;
-            write_str(&mut w, &e.parent)?;
-            w.write_all(&e.size.to_le_bytes())?;
-            w.write_all(&e.created.to_le_bytes())?;
-            w.write_all(&e.modified.to_le_bytes())?;
-            w.write_all(&e.accessed.to_le_bytes())?;
-            w.write_all(&e.attributes.to_le_bytes())?;
-            w.write_all(&[e.is_file as u8])?;
-            w.write_all(&e.depth.to_le_bytes())?;
+        let mut sorted: Vec<&FileEntry> = inner.entries.iter().map(|e| &**e).collect();
+        sorted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let mut last = "";
+        let mut b = Vec::with_capacity(512);
+        for e in sorted {
+            let shared = last.bytes().zip(e.path.bytes()).take_while(|(a, b)| a == b).count();
+            b.clear();
+            put_number(&mut b, shared as u64);
+            put_number(&mut b, (e.path.len() - shared) as u64);
+            b.extend_from_slice(&e.path.as_bytes()[shared..]);
+            // Times are mostly close together: store differences.
+            let zigzag = |a: u64, b: u64| {
+                let d = a.wrapping_sub(b) as i64;
+                ((d << 1) ^ (d >> 63)) as u64
+            };
+            put_number(&mut b, e.size << 1 | e.is_file as u64);
+            put_number(&mut b, e.modified);
+            put_number(&mut b, zigzag(e.created, e.modified));
+            put_number(&mut b, zigzag(e.accessed, e.modified));
+            put_number(&mut b, e.attributes as u64);
+            put_number(&mut b, e.depth as u64);
+            w.write_all(&b)?;
+            last = &e.path;
         }
         w.flush()?;
         Ok(())
     }
 
-    /// Read the compact binary database.
+    /// Read the database.
     pub fn load(path: &Path) -> Result<Self> {
-        let mut r = BufReader::new(File::open(path).context("Failed to open index file")?);
-        let mut magic = [0u8; 4];
-        r.read_exact(&mut magic)?;
-        if magic != DB_MAGIC.to_le_bytes() {
-            return Err(anyhow!("{} is not an everything-rs index", path.display()));
+        let data = std::fs::read(path).context("Failed to open index file")?;
+        if data.len() < 32 || data[0..4] != DB_MAGIC.to_le_bytes() {
+            return Err(anyhow!("{} is not a Findwren index", path.display()));
         }
-        let mut buf4 = [0u8; 4];
-        r.read_exact(&mut buf4)?;
-        let version = u32::from_le_bytes(buf4);
-        if version > DB_VERSION {
-            return Err(anyhow!("index version {} is newer than supported {}", version, DB_VERSION));
+        let version = u32::from_le_bytes(data[4..8].try_into()?);
+        if version != DB_VERSION {
+            return Err(anyhow!("index version {version} is not supported, expected {DB_VERSION}"));
         }
-        let count = read_u64(&mut r)?;
-        let total_size = read_u64(&mut r)?;
-        let indexed_at = read_u64(&mut r)?;
-        let duration = read_u64(&mut r)?;
+        let word = |i: usize| u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        let (count, indexed_at, duration) = (word(8) as usize, word(16), word(24));
+        let mut rest = &data[32..];
+        let damaged = || anyhow!("{} is damaged", path.display());
+        if count > rest.len() {
+            return Err(damaged());
+        }
 
-        let mut entries = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            let path = read_str(&mut r)?;
-            let name = read_str(&mut r)?;
-            let extension = read_str(&mut r)?;
-            let parent = read_str(&mut r)?;
-            let size = read_u64(&mut r)?;
-            let created = read_u64(&mut r)?;
-            let modified = read_u64(&mut r)?;
-            let accessed = read_u64(&mut r)?;
-            let mut ab = [0u8; 4];
-            r.read_exact(&mut ab)?;
-            let attributes = u32::from_le_bytes(ab);
-            let mut b = [0u8; 1];
-            r.read_exact(&mut b)?;
-            let is_file = b[0] != 0;
-            let mut db = [0u8; 4];
-            r.read_exact(&mut db)?;
-            let depth = u32::from_le_bytes(db);
-            entries.push(FileEntry {
-                path,
-                name,
-                extension,
-                parent,
-                size,
+        let mut inner = IndexInner {
+            entries: Vec::with_capacity(count),
+            by_path: HashMap::with_capacity(count),
+            stats: IndexStats { indexed_at, index_duration_ms: duration, ..Default::default() },
+            roots: Vec::new(),
+            exclude: Vec::new(),
+            use_mft: true,
+        };
+        let mut current: Vec<u8> = Vec::new();
+        for i in 0..count {
+            let mut next = || take_number(&mut rest).ok_or_else(damaged);
+            let (shared, len) = (next()? as usize, next()? as usize);
+            if shared > current.len() || len > rest.len() {
+                return Err(damaged());
+            }
+            current.truncate(shared);
+            current.extend_from_slice(&rest[..len]);
+            rest = &rest[len..];
+            let mut next = || take_number(&mut rest).ok_or_else(damaged);
+            let size = next()?;
+            let modified = next()?;
+            let mut near = || next().map(|z| modified.wrapping_add((z >> 1) ^ (z & 1).wrapping_neg()));
+            let (created, accessed) = (near()?, near()?);
+            let (attributes, depth) = (next()? as u32, next()? as u32);
+            let path = std::str::from_utf8(&current).map_err(|_| damaged())?;
+            let e = FileEntry {
+                size: size >> 1,
                 created,
                 modified,
                 accessed,
                 attributes,
-                is_file,
-                depth,
-            });
+                ..FileEntry::new(path, size & 1 == 1, depth)
+            };
+            inner.by_path.insert(Arc::clone(&e.path), i);
+            inner.entries.push(Arc::new(e));
         }
-
-        let mut by_path = HashMap::with_capacity(entries.len());
-        let mut dupe_counts = HashMap::new();
-        for (i, e) in entries.iter().enumerate() {
-            by_path.insert(e.path.clone(), i);
-            bump_dupe(&mut dupe_counts, e, 1);
-        }
-
-        let stats = IndexStats {
-            total_files: entries.iter().filter(|e| e.is_file).count() as u64,
-            total_folders: entries.iter().filter(|e| !e.is_file).count() as u64,
-            total_size,
-            indexed_at,
-            index_duration_ms: duration,
-            method: String::new(),
-        };
-
+        recompute_stats(&mut inner);
         Ok(Self {
-            inner: RwLock::new(IndexInner {
-                entries,
-                by_path,
-                dupe_counts,
-                stats,
-                sort_key: SortKey::default(),
-                sort_order: SortOrder::default(),
-                roots: Vec::new(),
-                exclude: Vec::new(),
-                use_mft: true,
-            }),
+            inner: RwLock::new(inner),
             version: AtomicU64::new(1),
             volumes: Mutex::new(Vec::new()),
+            order: Mutex::new(None),
         })
     }
 
-    /// JSON export, Everything's `-json` equivalent.
-    pub fn save_json(&self, path: &Path) -> Result<()> {
-        let entries = self.entries();
-        fs_write_json(path, &entries)
+    /// Take over the contents of an index loaded from disk.
+    pub fn adopt(&self, other: FileIndex, roots: Vec<PathBuf>, exclude: Vec<String>) {
+        let mut loaded = other.inner.into_inner().unwrap();
+        let mut inner = self.inner.write().unwrap();
+        (loaded.roots, loaded.exclude, loaded.use_mft) = (roots, exclude, inner.use_mft);
+        *inner = loaded;
+        self.version.fetch_add(1, Ordering::Release);
     }
-}
 
-fn fs_write_json(path: &Path, entries: &[FileEntry]) -> Result<()> {
-    let json = serde_json::to_string(entries)?;
-    std::fs::write(path, json).context("Failed to write JSON")?;
-    Ok(())
 }
 
 // ------------------------------------------------------------------ helpers
@@ -610,21 +617,10 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-pub fn split_name(path: &str) -> (String, String) {
-    let name = match path.rfind(['\\', '/']) {
-        Some(i) => &path[i + 1..],
-        None => path,
-    };
-    match name.rfind('.') {
-        Some(i) if i > 0 => (name.to_string(), name[i + 1..].to_lowercase()),
-        _ => (name.to_string(), String::new()),
-    }
-}
-
-pub fn parent_of(path: &str) -> String {
+pub fn parent_of(path: &str) -> &str {
     match path.rfind(['\\', '/']) {
-        Some(i) if i > 0 => path[..i].to_string(),
-        _ => String::new(),
+        Some(i) => &path[..i],
+        None => "",
     }
 }
 
@@ -679,7 +675,7 @@ fn is_excluded(dir: &str, exclude_lower: &[String]) -> bool {
     }
 }
 
-/// Enumerate one directory with the large-fetch flag Everything uses.
+/// Enumerate one directory with the large-fetch flag NTFS search tools use.
 fn enumerate_dir(dir: &str) -> Result<Vec<RawEntry>> {
     let mut out = Vec::new();
     find_each(&verbatim(&format!("{dir}\\*")), |fd| {
@@ -755,20 +751,13 @@ impl RawEntry {
     }
 
     fn into_entry(self, depth: u32) -> FileEntry {
-        let (name, extension) = split_name(&self.path);
-        let parent = parent_of(&self.path);
         FileEntry {
-            path: self.path,
-            name,
-            extension,
             size: self.size,
             created: self.created,
             modified: self.modified,
             accessed: self.accessed,
             attributes: self.attributes,
-            is_file: !self.is_dir,
-            depth,
-            parent,
+            ..FileEntry::new(self.path, !self.is_dir, depth)
         }
     }
 }
@@ -778,7 +767,7 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..len])
 }
 
-/// Depth-first scan below `root`, skipping excluded prefixes and junctions.
+/// Depth-first scan below `root`, skipping excluded prefixes.
 fn scan_root(root: &str, depth: u32, exclude: &[String]) -> Vec<FileEntry> {
     let mut out = Vec::new();
     let mut stack: Vec<(String, u32)> = vec![(root.to_string(), depth)];
@@ -788,10 +777,8 @@ fn scan_root(root: &str, depth: u32, exclude: &[String]) -> Vec<FileEntry> {
         }
         let Ok(entries) = enumerate_dir(&dir) else { continue };
         for e in entries {
-            if e.is_junction() {
-                continue;
-            }
-            if e.is_dir {
+            // Junctions are listed, but what is behind them belongs elsewhere.
+            if e.is_dir && !e.is_junction() {
                 stack.push((e.path.clone(), depth + 1));
             }
             out.push(e.into_entry(depth + 1));
@@ -845,9 +832,6 @@ fn assemble(
             continue;
         }
         let known = mft.get(r.frn);
-        if ntfs::is_junction(r.attributes, known.map_or(0, |m| m.reparse_tag)) {
-            continue;
-        }
         let is_dir = r.attributes & ntfs::FILE_ATTRIBUTE_DIRECTORY != 0;
         let (record, parent) = (r.frn & ntfs::FRN_MASK, r.parent_frn & ntfs::FRN_MASK);
         let others = links.get(&record).into_iter().flatten().copied();
@@ -864,17 +848,11 @@ fn assemble(
             let path = format!("{dir}\\{name}");
             let mut e = match known {
                 Some(m) => FileEntry {
-                    extension: split_name(name).1,
-                    name: name.to_string(),
-                    path,
-                    parent: dir.clone(),
                     size: if is_dir { 0 } else { m.size },
                     created: ticks_to_unix(m.created),
                     modified: ticks_to_unix(m.modified),
                     accessed: ticks_to_unix(m.accessed),
-                    attributes: 0,
-                    is_file: !is_dir,
-                    depth: 0,
+                    ..FileEntry::new(path, !is_dir, 0)
                 },
                 // Created or replaced between the two passes.
                 None => match find_path(&path) {
@@ -892,23 +870,10 @@ fn assemble(
 
 // ------------------------------------------------------------------ index internals
 
-fn bump_dupe(counts: &mut HashMap<(String, u64), u32>, e: &FileEntry, delta: i32) {
-    if !e.is_file {
-        return;
-    }
-    let key = (e.name.to_lowercase(), e.size);
-    let cur = counts.get(&key).copied().unwrap_or(0) as i64;
-    let next = cur + delta as i64;
-    if next <= 0 {
-        counts.remove(&key);
-    } else {
-        counts.insert(key, next as u32);
-    }
-}
-
 impl IndexInner {
     /// Insert or replace. Returns true when something changed.
     fn put(&mut self, e: FileEntry) -> bool {
+        let e = Arc::new(e);
         match self.by_path.get(&e.path) {
             Some(&i) if self.entries[i] == e => return false,
             Some(&i) => {
@@ -925,7 +890,7 @@ impl IndexInner {
     }
 
     /// Remove one path in constant time (the last entry fills the hole).
-    fn take(&mut self, path: &str) -> Option<FileEntry> {
+    fn take(&mut self, path: &str) -> Option<Arc<FileEntry>> {
         let i = self.by_path.remove(path)?;
         let e = self.entries.swap_remove(i);
         if let Some(moved) = self.entries.get(i) {
@@ -936,7 +901,6 @@ impl IndexInner {
     }
 
     fn count(&mut self, e: &FileEntry, delta: i32) {
-        bump_dupe(&mut self.dupe_counts, e, delta);
         let d = delta as i64;
         let s = &mut self.stats;
         if e.is_file {
@@ -965,49 +929,44 @@ fn recompute_stats(inner: &mut IndexInner) {
     inner.stats.total_size = size;
 }
 
-pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, order: SortOrder) {
-    let cmp = |a: &FileEntry, b: &FileEntry| -> std::cmp::Ordering {
-        match key {
-            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortKey::FullPath => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Extension => a.extension.cmp(&b.extension),
-            SortKey::Created => a.created.cmp(&b.created),
-            SortKey::Modified => a.modified.cmp(&b.modified),
-            SortKey::Accessed => a.accessed.cmp(&b.accessed),
-            SortKey::Attributes => a.attributes.cmp(&b.attributes),
-            SortKey::Parent => a.parent.to_lowercase().cmp(&b.parent.to_lowercase()),
-        }
-    };
-    if order == SortOrder::Ascending {
-        entries.sort_by(cmp);
-    } else {
-        entries.sort_by(|a, b| cmp(a, b).reverse());
+/// Sort positions by one key; ties keep their order. Folders have no size and
+/// come before the smallest file.
+pub fn sort_positions(p: &mut [u32], entries: &[Arc<FileEntry>], key: SortKey) {
+    let at = |i: &u32| &entries[*i as usize];
+    match key {
+        SortKey::Name => p.sort_by_cached_key(|i| at(i).name().to_lowercase()),
+        SortKey::FullPath => p.sort_by_cached_key(|i| at(i).path.to_lowercase()),
+        SortKey::Parent => p.sort_by_cached_key(|i| at(i).parent().to_lowercase()),
+        SortKey::Extension => p.sort_by_cached_key(|i| at(i).extension().to_lowercase()),
+        SortKey::Size => p.sort_by_key(|i| if at(i).is_file { at(i).size + 1 } else { 0 }),
+        SortKey::Created => p.sort_by_key(|i| at(i).created),
+        SortKey::Modified => p.sort_by_key(|i| at(i).modified),
+        SortKey::Accessed => p.sort_by_key(|i| at(i).accessed),
+        SortKey::Attributes => p.sort_by_key(|i| at(i).attributes),
     }
 }
 
 // ------------------------------------------------------------------ binary io
 
-fn write_str<W: Write>(w: &mut W, s: &str) -> Result<()> {
-    let b = s.as_bytes();
-    w.write_all(&(b.len() as u32).to_le_bytes())?;
-    w.write_all(b)?;
-    Ok(())
+fn put_number(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
 }
 
-fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(u64::from_le_bytes(b))
-}
-
-fn read_str<R: Read>(r: &mut R) -> Result<String> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    let len = u32::from_le_bytes(b) as usize;
-    let mut s = vec![0u8; len];
-    r.read_exact(&mut s)?;
-    Ok(String::from_utf8_lossy(&s).to_string())
+fn take_number(b: &mut &[u8]) -> Option<u64> {
+    let mut n = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&first, rest) = b.split_first()?;
+        *b = rest;
+        n |= ((first & 0x7F) as u64) << shift;
+        if first & 0x80 == 0 {
+            return Some(n);
+        }
+    }
+    None
 }
 
 // ------------------------------------------------------------------ tests
@@ -1023,11 +982,18 @@ mod tests {
     }
 
     #[test]
-    fn split_name_extracts_extension() {
-        assert_eq!(split_name("C:\\a\\b.txt"), ("b.txt".into(), "txt".into()));
-        assert_eq!(split_name("C:\\a\\noext"), ("noext".into(), "".into()));
-        assert_eq!(split_name("C:\\a\\.hidden"), (".hidden".into(), "".into()));
-        assert_eq!(split_name("C:\\a\\tar.gz"), ("tar.gz".into(), "gz".into()));
+    fn entry_parts() {
+        let part = |p: &str| {
+            let e = FileEntry::new(p, true, 1);
+            (e.name().to_string(), e.extension().to_string())
+        };
+        assert_eq!(part("C:\\a\\b.TXT"), ("b.TXT".into(), "TXT".into()));
+        assert_eq!(part("C:\\a.b\\noext"), ("noext".into(), "".into()));
+        assert_eq!(part("C:\\a\\.hidden"), (".hidden".into(), "hidden".into()));
+        let json = serde_json::to_value(FileEntry::new("C:\\a\\b.TXT", true, 1)).unwrap();
+        assert_eq!((&json["name"], &json["extension"], &json["parent"]), (&"b.TXT".into(), &"txt".into(), &"C:\\a".into()));
+        let back: FileEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(back, FileEntry::new("C:\\a\\b.TXT", true, 1));
     }
 
     #[test]
@@ -1060,39 +1026,36 @@ mod tests {
     }
 
     #[test]
-    fn dupe_counts_only_report_duplicates() {
-        let idx = FileIndex::new();
-        idx.upsert(entry("C:\\a\\same.txt", true, 100));
-        idx.upsert(entry("C:\\b\\same.txt", true, 100));
-        idx.upsert(entry("C:\\c\\uniq.txt", true, 100));
-        let d = idx.dupe_counts();
-        assert_eq!(d.get(&("same.txt".into(), 100)).copied(), Some(2));
-        assert!(!d.contains_key(&("uniq.txt".to_string(), 100)));
-    }
-
-    #[test]
     fn binary_db_roundtrip() {
-        let dir = std::env::temp_dir();
-        let path = dir.join("everything_rs_test.db");
+        let path = std::env::temp_dir().join(format!("findwren-db-{}.db", std::process::id()));
         let idx = FileIndex::new();
-        idx.upsert(entry("C:\\x\\y.txt", true, 42));
-        idx.upsert(entry("C:\\x\\sub", false, 0));
+        let mut a = entry("C:\\x\\été.TXT", true, u64::MAX >> 1);
+        (a.created, a.modified, a.accessed, a.attributes) = (5, 1_767_225_600, 1_767_225_601, 0x8000_0020);
+        let mut b = entry("C:\\x\\étb", false, 0);
+        b.created = u64::MAX;
+        for e in [a.clone(), entry("C:\\x", false, 0), b.clone()] {
+            idx.upsert(e);
+        }
         idx.save(&path).unwrap();
-
         let loaded = FileIndex::load(&path).unwrap();
-        assert_eq!(loaded.len(), 2);
-        let e = loaded.get("C:\\x\\y.txt").unwrap();
-        assert_eq!(e.size, 42);
-        assert!(e.is_file);
-        assert_eq!(e.extension, "txt");
-        assert_eq!(e.parent, "C:\\x");
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(*loaded.get(&a.path).unwrap(), a);
+        assert_eq!(*loaded.get(&b.path).unwrap(), b, "paths may share half a character");
+        assert_eq!((loaded.stats().total_files, loaded.stats().total_folders), (1, 2));
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes[0..8], *b"FWRN\x04\0\0\0");
+        assert_eq!(bytes[8..16], 3u64.to_le_bytes());
+        assert_eq!(bytes[32..38], *b"\0\x04C:\\x", "first entry: nothing shared, four bytes");
+        std::fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
+        assert!(FileIndex::load(&path).is_err(), "cut short");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn load_rejects_foreign_file() {
         let dir = std::env::temp_dir();
-        let path = dir.join("everything_rs_bad.db");
+        let path = dir.join("findwren_bad.db");
         std::fs::write(&path, b"not an index").unwrap();
         assert!(FileIndex::load(&path).is_err());
         let _ = std::fs::remove_file(&path);
@@ -1100,14 +1063,14 @@ mod tests {
 
     #[test]
     fn sort_orders_by_key() {
-        let mut v = vec![
-            entry("C:\\b.txt", true, 5),
-            entry("C:\\a.txt", true, 9),
-        ];
-        sort_entries(&mut v, SortKey::Name, SortOrder::Ascending);
-        assert_eq!(v[0].name, "a.txt");
-        sort_entries(&mut v, SortKey::Size, SortOrder::Descending);
-        assert_eq!(v[0].size, 9);
+        let v = [entry("C:\\b.txt", true, 5), entry("C:\\a.txt", true, 9), entry("C:\\dir", false, 0), entry("C:\\0", true, 0)].map(Arc::new);
+        let order = |k| {
+            let mut p = vec![0, 1, 2, 3];
+            sort_positions(&mut p, &v, k);
+            p
+        };
+        assert_eq!(order(SortKey::Name), [3, 1, 0, 2]);
+        assert_eq!(order(SortKey::Size), [2, 3, 0, 1], "folders before empty files");
     }
 
     #[test]
@@ -1168,20 +1131,21 @@ mod tests {
 
         let mut got = assemble(&records, &mft, &tree, &["f:\\skip".to_string()]);
         got.sort_by(|a, b| a.path.cmp(&b.path));
-        let paths: Vec<_> = got.iter().map(|e| (e.path.as_str(), e.is_file, e.depth)).collect();
+        let paths: Vec<_> = got.iter().map(|e| (&*e.path, e.is_file, e.depth)).collect();
         assert_eq!(
             paths,
             [
                 ("F:\\OneDrive", false, 1),
                 ("F:\\docs", false, 1),
                 ("F:\\docs\\a.TXT", true, 2),
+                ("F:\\junction", false, 1),
                 ("F:\\link.txt", true, 1),
                 ("F:\\skip", false, 1),
             ]
         );
         let f = &got[2];
         assert_eq!((f.size, f.modified, f.attributes), (42, 7, 0x20));
-        assert_eq!((f.extension.as_str(), f.parent.as_str()), ("txt", "F:\\docs"));
+        assert_eq!((f.extension(), f.parent()), ("TXT", "F:\\docs"));
     }
 
     #[test]
@@ -1206,7 +1170,7 @@ mod tests {
 
     #[test]
     fn batch_follows_the_file_system() {
-        let dir = std::env::temp_dir().join(format!("evrs-batch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("findwren-batch-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub\\x.txt"), b"12345").unwrap();
         let p = |s: &str| dir.join(s).to_string_lossy().to_string();
@@ -1223,7 +1187,7 @@ mod tests {
 
     #[test]
     fn rescan_of_a_loaded_index_keeps_its_folder() {
-        let dir = std::env::temp_dir().join(format!("evrs-rescan-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("findwren-rescan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"1").unwrap();
         std::fs::write(dir.join("b.txt"), b"2").unwrap();

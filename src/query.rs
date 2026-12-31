@@ -1,4 +1,4 @@
-//! Everything search syntax: tokenizer, parser, evaluator.
+//! Search syntax, compatible with voidtools Everything: tokenizer, parser, evaluator.
 //!
 //! Grammar (Everything 1.5):
 //!   query   := or_expr
@@ -12,9 +12,11 @@
 //! Functions accept comparison operators, ranges, lists (`;`), sub-expressions
 //! (`content:<a b>`) and `$property:` substitution.
 
+use crate::dates::{self, Span};
 use crate::index::FileEntry;
 use anyhow::{Result, anyhow};
 use regex::Regex;
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 // ------------------------------------------------------------------ tokenizer
@@ -76,23 +78,37 @@ fn tokenize(q: &str) -> Result<Vec<Tok>> {
     Ok(toks)
 }
 
-/// Operator chars only act as operators at term boundaries: start of input,
-/// after whitespace, or (for `>`) before whitespace/end. Inline uses like
-/// `size:>1mb`, `size:<1mb` or `size:!5mb` stay part of the term.
+/// `|` always separates; `<` and `!` count where a term starts, `>` closes an
+/// open group. After a colon they compare: `size:>1mb`, `<size:<1kb | foo>`.
 fn is_op_pos(chars: &[char], i: usize) -> bool {
+    let before = i.checked_sub(1).map(|i| chars[i]);
+    let starts = before.is_none_or(|c| c.is_whitespace() || matches!(c, '<' | '|' | '!'));
     match chars[i] {
-        '<' => i == 0 || chars[i - 1].is_whitespace(),
-        '|' => i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '<',
-        '!' => i == 0 || chars[i - 1].is_whitespace(),
+        '|' => true,
+        '<' | '!' => starts && !after_colon(chars, i),
         '>' => {
-            i == 0
-                || chars[i - 1].is_whitespace()
-                || chars[i - 1] == '<'
-                || i + 1 >= chars.len()
-                || chars[i + 1].is_whitespace()
+            let ends = chars.get(i + 1).is_none_or(|c| c.is_whitespace() || matches!(c, '>' | '|'));
+            starts && !after_colon(chars, i) || before != Some(':') && (ends || inside_group(chars, i))
         }
         _ => false,
     }
+}
+
+/// `size:<` and `size:!`: the operator belongs to the function before it.
+fn after_colon(chars: &[char], i: usize) -> bool {
+    chars[..i].iter().rev().find(|c| !matches!(c, '<' | '>' | '!' | '=')) == Some(&':') && !chars[..i].last().is_none_or(|c| c.is_whitespace())
+}
+
+fn inside_group(chars: &[char], i: usize) -> bool {
+    let mut depth = 0i32;
+    for k in 0..i {
+        match chars[k] {
+            '<' if k == 0 || (chars[k - 1] != ':' && !after_colon(chars, k)) => depth += 1,
+            '>' if depth > 0 && chars[k - 1] != ':' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
 }
 
 /// The term scanner stops at whitespace, quotes, and operator chars that are
@@ -384,7 +400,7 @@ fn pure_modifier_mods(t: &str) -> Option<TermMods> {
         };
         let norm = normalize(head_name);
         let global = norm.starts_with('?');
-        let norm = norm.trim_start_matches('?').to_string();
+        let norm = alias(norm.trim_start_matches('?')).to_string();
         let negated = norm.starts_with("no");
         let bare = norm.strip_prefix("no").unwrap_or(&norm).to_string();
         if let Some(field) = modifier_field(&bare) {
@@ -460,7 +476,7 @@ fn parse_term(raw: &str, global: &TermMods) -> Result<Node> {
         };
         let norm = normalize(head_name);
         let global_flag = norm.starts_with('?');
-        let norm = norm.trim_start_matches('?').to_string();
+        let norm = alias(norm.trim_start_matches('?')).to_string();
         let negated = norm.starts_with("no");
         let bare = norm.strip_prefix("no").unwrap_or(&norm).to_string();
 
@@ -524,7 +540,8 @@ fn parse_term(raw: &str, global: &TermMods) -> Result<Node> {
         }));
     }
 
-    if text.is_empty() && func.is_none() {
+    // `file:` or `folder:` alone means every file or folder.
+    if text.is_empty() && func.is_none() && !(mods.file_only || mods.folder_only) {
         return Err(anyhow!("Empty search term"));
     }
 
@@ -534,6 +551,27 @@ fn parse_term(raw: &str, global: &TermMods) -> Result<Node> {
         mods,
         quoted,
     }))
+}
+
+/// Short and older names of functions and modifiers.
+fn alias(name: &str) -> &str {
+    match name {
+        "dm" => "datemodified",
+        "dc" => "datecreated",
+        "da" => "dateaccessed",
+        "attrib" => "attributes",
+        "infolder" | "nosubfolders" => "parent",
+        "parents" => "depth",
+        "ww" | "wholeword" => "wholewords",
+        "noww" | "nowholeword" => "nowholewords",
+        "wfn" | "wholefilename" | "exact" => "whole",
+        "nowfn" | "nowholefilename" => "nowhole",
+        "startswith" => "startwith",
+        "endswith" => "endwith",
+        "files" => "file",
+        "folders" => "folder",
+        _ => name,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -618,22 +656,26 @@ fn set_modifier(m: &mut TermMods, field: ModField, on: bool) {
     }
 }
 
-/// Everything's built-in type filters.
-const DEFAULT_FILTERS: [(&str, &str); 6] = [
-    ("audio", "mp3;flac;wav;ogg;oga;m4a;aac;wma;opus;mid;midi;ape;alac;ac3;amr;it;xm;s3m;mod;mp2;aiff;au;vox;gsm;wv;mmf;rf64"),
-    ("doc", "doc;docx;xls;xlsx;ppt;pptx;odt;ods;odp;pdf;txt;rtf;mobi;epub;djv;djvu;md;tex;html;xhtml;xml;json;csv;log;ini;cfg;yaml;yml;toml;py;rs;cpp;c;h;hpp;java;js;ts;css;sql;php;ipynb"),
-    ("exe", "exe;dll;sys;msi;com;scr;bat;cmd;ps1;vbs;jar;apk;app;deb;rpm;lnk;nt;efi;ocx;drv;cpl;gadget;msu;msp"),
-    ("image", "jpg;jpeg;png;gif;bmp;tif;tiff;webp;ico;cur;svg;psd;raw;cr2;nef;dng;orf;rw2;arw;heic;heif;avif;jxl;pcx;tga;exif;ppm;pgm;pbm;hdr"),
-    ("video", "mp4;avi;mkv;mov;wmv;flv;f4v;webm;mpg;mpeg;m4v;vob;ogv;3gp;3g2;ts;mts;m2ts;divx;rm;rmvb;asf;dv;h264;hevc;mpv"),
-    ("zip", "zip;rar;7z;tar;gz;tgz;bz2;xz;zst;lz;lzh;cab;iso;ace;arj;jar;war;ear;apk;deb;rpm;dmg;vhd;vhdx;wim;esd;alz;cpi;ha;pak"),
+/// The type filters of Everything 1.4.
+const DEFAULT_FILTERS: [(&str, &str); 7] = [
+    ("audio", "aac;ac3;aif;aifc;aiff;au;cda;dts;fla;flac;it;m1a;m2a;m3u;m4a;mid;midi;mka;mod;mp2;mp3;mpa;ogg;opus;ra;rmi;snd;spc;umx;voc;wav;wma;xm"),
+    ("zip", "7z;ace;arj;bz2;cab;gz;gzip;jar;r00;r01;r02;r03;r04;r05;r06;r07;r08;r09;r10;r11;r12;r13;r14;r15;r16;r17;r18;r19;r20;r21;r22;r23;r24;r25;r26;r27;r28;r29;rar;tar;tgz;z;zip"),
+    ("doc", "c;chm;cpp;csv;cxx;doc;docm;docx;dot;dotm;dotx;h;hpp;htm;html;hxx;ini;java;lua;mht;mhtml;odt;pdf;potm;potx;ppam;pps;ppsm;ppsx;ppt;pptm;pptx;rtf;sldm;sldx;thmx;txt;vsd;wpd;wps;wri;xlam;xls;xlsb;xlsm;xlsx;xltm;xltx;xml"),
+    ("exe", "bat;cmd;exe;msi;msp;scr"),
+    ("pic", PICTURES),
+    ("image", PICTURES),
+    ("video", "3g2;3gp;3gp2;3gpp;amr;amv;asf;avi;bdmv;bik;d2v;divx;drc;dsa;dsm;dss;dsv;evo;f4v;flc;fli;flic;flv;hdmov;ifo;ivf;m1v;m2p;m2t;m2ts;m2v;m4b;m4p;m4v;mkv;mov;mp2v;mp4;mp4v;mpe;mpeg;mpg;mpls;mpv2;mpv4;mts;ogm;ogv;pss;pva;qt;ram;ratdvd;rm;rmm;rmvb;roq;rpm;smil;smk;swf;tp;tpr;ts;vob;vp6;webm;wm;wmp;wmv"),
 ];
+const PICTURES: &str = "ani;bmp;gif;ico;jpe;jpeg;jpg;pcx;png;psd;tga;tif;tiff;webp;wmf";
 
-const KNOWN_FUNCS: [&str; 26] = [
+const KNOWN_FUNCS: [&str; 34] = [
     "name", "path", "parent", "ext", "extension", "size", "fileindex", "folderindex",
     "filetime-created", "filetime-modified", "filetime-accessed",
     "date-created", "date-modified", "date-accessed",
     "attributes", "len", "depth", "content", "dupe", "child",
     "rigid", "any", "all", "empty", "type", "hash",
+    "sizedupe", "dmdupe", "namepartdupe", "childcount", "childfilecount", "childfoldercount",
+    "count", "root",
 ];
 
 // ------------------------------------------------------------------ context
@@ -666,7 +708,7 @@ impl Default for SearchContext {
 
 // ------------------------------------------------------------------ search
 
-pub fn search(query: &str, files: &[FileEntry], ctx: &SearchContext, limit: usize) -> Result<Vec<usize>> {
+pub fn search<T: Borrow<FileEntry> + Sync>(query: &str, files: &[T], ctx: &SearchContext, limit: usize) -> Result<Vec<usize>> {
     let toks = tokenize(query)?;
     if toks.is_empty() {
         return Ok(Vec::new());
@@ -682,48 +724,34 @@ pub fn search(query: &str, files: &[FileEntry], ctx: &SearchContext, limit: usiz
         return Err(anyhow!("Unexpected trailing token in search"));
     }
 
-    let dupe_counts = if ast_uses_dupe(&ast) {
-        Some(build_dupe_counts(files))
-    } else {
-        None
+    let tables = build_tables(&ast, files);
+    let limit = limit.min(count_limit(&ast).unwrap_or(limit));
+    let scan = |base: usize, part: &[T]| {
+        let hits = part.iter().enumerate().filter(|(_, f)| eval(&ast, (*f).borrow(), ctx, &tables));
+        hits.map(|(i, _)| base + i).take(limit).collect::<Vec<usize>>()
     };
-
-    let mut out = Vec::new();
-    for (i, f) in files.iter().enumerate() {
-        if eval(&ast, f, ctx, &dupe_counts) {
-            out.push(i);
-            if out.len() >= limit {
-                break;
-            }
-        }
+    if files.len() < 20_000 {
+        return Ok(scan(0, files));
     }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let size = files.len().div_ceil(threads);
+    let mut out = std::thread::scope(|s| {
+        let scan = &scan;
+        let parts: Vec<_> = files.chunks(size).enumerate().map(|(n, part)| s.spawn(move || scan(n * size, part))).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect::<Vec<usize>>()
+    });
+    out.truncate(limit);
     Ok(out)
 }
 
-fn build_dupe_counts(files: &[FileEntry]) -> HashMap<(String, u64), u32> {
-    let mut counts: HashMap<(String, u64), u32> = HashMap::new();
-    for f in files {
-        if f.is_file {
-            *counts.entry((f.name.to_lowercase(), f.size)).or_insert(0) += 1;
-        }
-    }
-    counts
-}
 
-fn ast_uses_dupe(n: &Node) -> bool {
-    match n {
-        Node::Term(t) => t.func.as_deref() == Some("dupe"),
-        Node::Or(v) | Node::And(v) => v.iter().any(ast_uses_dupe),
-        Node::Not(b) => ast_uses_dupe(b),
-    }
-}
 
-fn eval(n: &Node, f: &FileEntry, ctx: &SearchContext, dupes: &Option<HashMap<(String, u64), u32>>) -> bool {
+fn eval(n: &Node, f: &FileEntry, ctx: &SearchContext, tables: &Tables) -> bool {
     match n {
-        Node::Or(v) => v.iter().any(|c| eval(c, f, ctx, dupes)),
-        Node::And(v) => v.iter().all(|c| eval(c, f, ctx, dupes)),
-        Node::Not(b) => !eval(b, f, ctx, dupes),
-        Node::Term(t) => eval_term(t, f, ctx, dupes),
+        Node::Or(v) => v.iter().any(|c| eval(c, f, ctx, tables)),
+        Node::And(v) => v.iter().all(|c| eval(c, f, ctx, tables)),
+        Node::Not(b) => !eval(b, f, ctx, tables),
+        Node::Term(t) => eval_term(t, f, ctx, tables),
     }
 }
 
@@ -733,7 +761,7 @@ fn eval_term(
     t: &TermSpec,
     f: &FileEntry,
     ctx: &SearchContext,
-    dupes: &Option<HashMap<(String, u64), u32>>,
+    tables: &Tables,
 ) -> bool {
     if t.mods.file_only && !f.is_file {
         return false;
@@ -748,43 +776,57 @@ fn eval_term(
         return false;
     }
 
-    // Empty value matches "any non-empty text / any non-zero number".
-    let empty_value = t.text.is_empty();
 
     match t.func.as_deref() {
-        Some("size") => return eval_numeric(&t.text, f.size, Granularity::Size),
-        Some("len") => return eval_numeric(&t.text, f.name.chars().count() as u64, Granularity::Count),
+        Some("size") => return f.is_file && eval_size(&t.text, f.size),
+        Some("len") => return eval_numeric(&t.text, f.name().chars().count() as u64, Granularity::Count),
         Some("depth") => return eval_numeric(&t.text, f.depth as u64, Granularity::Count),
-        Some("dupe") => {
-            if empty_value {
-                return dupes
-                    .as_ref()
-                    .map(|d| d.get(&(f.name.to_lowercase(), f.size)).copied().unwrap_or(0) > 1)
-                    .unwrap_or(false);
-            }
-            return eval_numeric(&t.text, dupes.as_ref().map(|d| d.get(&(f.name.to_lowercase(), f.size)).copied().unwrap_or(0) as u64).unwrap_or(0), Granularity::Count);
+        Some(kind @ ("dupe" | "sizedupe" | "dmdupe" | "namepartdupe")) => {
+            return dupe_key(kind, f).is_some_and(|k| tables.dupes.get(kind).is_some_and(|m| m.get(&k).is_some_and(|n| *n > 1)));
         }
+        Some("childcount" | "childfilecount" | "childfoldercount" | "empty") => {
+            if f.is_file {
+                return false;
+            }
+            let (files, folders) = tables.children.get(&*f.path).copied().unwrap_or((0, 0));
+            return match t.func.as_deref() {
+                Some("empty") => files + folders == 0,
+                Some("childfilecount") => eval_count(&t.text, files),
+                Some("childfoldercount") => eval_count(&t.text, folders),
+                _ => eval_count(&t.text, files + folders),
+            };
+        }
+        // Applied to the result list as a whole.
+        Some("count") => return true,
+        Some("root") => return f.parent().is_empty(),
         Some("fileindex") => return f.is_file,
         Some("folderindex") => return !f.is_file,
         Some("ext") | Some("extension") => {
             let target = strip_leading_dot(&t.text);
+            if target.is_empty() {
+                return f.is_file && f.extension().is_empty();
+            }
             // `ext:mp3;flac` and the audio:/doc:/... macros are `;` lists.
             if target.contains(';') && !t.mods.plain_tail {
                 return target.split(';').any(|part| {
                     let p = strip_leading_dot(part.trim());
-                    !p.is_empty() && match_values(&f.extension, p, &t.mods, ctx, MatchMode::Whole)
+                    !p.is_empty() && match_values(f.extension(), p, &t.mods, ctx, MatchMode::Whole)
                 });
             }
-            return match_values(&f.extension, target, &t.mods, ctx, MatchMode::Whole);
+            return match_values(f.extension(), target, &t.mods, ctx, MatchMode::Whole);
         }
         Some("name") => {
-            return match_values(&f.name, &t.text, &t.mods, ctx, default_mode(&t.mods, ctx));
+            return match_values(f.name(), &t.text, &t.mods, ctx, default_mode(&t.mods, ctx));
         }
         Some("path") => {
             return match_values(&f.path, &t.text, &t.mods, ctx, default_mode(&t.mods, ctx));
         }
         Some("parent") => {
-            return match_values(&f.parent, &t.text, &t.mods, ctx, default_mode(&t.mods, ctx));
+            // A full path means exactly that folder; text matches anywhere.
+            if t.text.contains(':') {
+                return f.parent().eq_ignore_ascii_case(t.text.trim_end_matches('\\'));
+            }
+            return match_values(f.parent(), &t.text, &t.mods, ctx, default_mode(&t.mods, ctx));
         }
         Some("attributes") => return eval_attributes(&t.text, f.attributes),
         // parse_term stores normalized (hyphen-stripped) function names.
@@ -793,22 +835,13 @@ fn eval_term(
         Some("filetimeaccessed") | Some("dateaccessed") => return eval_date(&t.text, f.accessed),
         Some("content") => return eval_content(&t.text, f, &t.mods),
         Some("child") => return eval_child(&t.text, f, ctx),
-        Some("empty") => return empty_value_or(f),
         _ => {}
     }
 
     // Literal text: name by default, full path when `path:` or the default says so.
-    let match_path = t.mods.match_path.unwrap_or(ctx.match_path_default);
-    let hay = if match_path { &f.path } else { &f.name };
+    let match_path = t.mods.match_path.unwrap_or(ctx.match_path_default || (t.text.contains('\\') && !t.mods.regex.unwrap_or(ctx.regex_default)));
+    let hay = if match_path { &f.path } else { f.name() };
     match_values(hay, &t.text, &t.mods, ctx, default_mode(&t.mods, ctx))
-}
-
-fn empty_value_or(f: &FileEntry) -> bool {
-    if f.is_file {
-        f.size != 0
-    } else {
-        !f.name.is_empty()
-    }
 }
 
 fn default_mode(m: &TermMods, ctx: &SearchContext) -> MatchMode {
@@ -945,12 +978,13 @@ fn whole_word_contains(hay: &str, needle: &str) -> bool {
         return n.is_empty();
     }
     'outer: for start in 0..=(h.len() - n.len()) {
-        let before_ok = start == 0 || !h[start - 1].is_alphanumeric();
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let before_ok = start == 0 || !word(h[start - 1]);
         if !before_ok {
             continue;
         }
         let end = start + n.len();
-        let after_ok = end >= h.len() || !h[end].is_alphanumeric();
+        let after_ok = end >= h.len() || !word(h[end]);
         if !after_ok {
             continue;
         }
@@ -1022,67 +1056,45 @@ enum Granularity {
     Count,
 }
 
+/// Numbers match a window: a plain number only itself, a number with a unit
+/// everything shown as that many units, rounded up (`size:2kb` is 1025..=2048).
 fn eval_numeric(spec: &str, value: u64, gran: Granularity) -> bool {
     let s = spec.trim();
     if s.is_empty() {
         return value != 0;
     }
-
-    // Range: `a..b` or `a-b`.
+    // (highest value below the window, highest value inside)
+    let window = |t: &str| {
+        let (v, unit) = parse_number_with_unit(t)?;
+        if gran == Granularity::Count || unit == 1 {
+            return Some((v as i128 - 1, v as i128));
+        }
+        let top = v.div_ceil(unit) as i128 * unit as i128;
+        Some((top - unit as i128, top))
+    };
+    let value = value as i128;
     if let Some((a, b)) = split_range(s) {
-        if let (Some(lo), Some(hi)) = (parse_number(&a), parse_number(&b)) {
-            return value >= lo && value <= hi;
-        }
-        return false;
+        let low = if a.is_empty() { Some(-1) } else { window(&a).map(|w| w.0) };
+        let high = if b.is_empty() { Some(i128::MAX) } else { window(&b).map(|w| w.1) };
+        return matches!((low, high), (Some(l), Some(h)) if value > l && value <= h);
     }
-
-    // Comparison operators, longest first so `<=` beats `<`.
-    for op in ["<=", ">=", "==", "!=", "=", "<", ">"] {
-        if let Some(rest) = s.strip_prefix(op) {
-            if let Some(v) = parse_number(rest) {
-                return match op {
-                    "<=" => value <= v,
-                    ">=" => value >= v,
-                    "==" | "=" => value == v,
-                    "!=" => value != v,
-                    "<" => value < v,
-                    ">" => value > v,
-                    _ => false,
-                };
-            }
+    for op in ["<=", ">=", "==", "!=", "=", "<", ">", "!", ""] {
+        if let Some((below, top)) = s.strip_prefix(op).and_then(|rest| window(rest)) {
+            return match op {
+                "<" => value <= below,
+                "<=" => value <= top,
+                ">" => value > top,
+                ">=" => value > below,
+                "!" | "!=" => value <= below || value > top,
+                _ => value > below && value <= top,
+            };
         }
     }
-
-    // `!value` — not equal with granularity.
-    if let Some(rest) = s.strip_prefix('!') {
-        if let Some((v, mult)) = parse_number_with_unit(rest) {
-            return !in_granularity(value, v, mult, gran);
-        }
-    }
-
-    // Plain value: granularity window (size:1kb => 1024..2047).
-    if let Some((v, mult)) = parse_number_with_unit(s) {
-        return in_granularity(value, v, mult, gran);
-    }
-
     false
 }
 
-fn in_granularity(value: u64, v: u64, mult: u64, gran: Granularity) -> bool {
-    match gran {
-        Granularity::Count => value == v,
-        Granularity::Size => {
-            if mult > 1 {
-                // Everything rounds down to the unit: size:1kb == 1024..2047.
-                value / mult == v / mult
-            } else {
-                value == v
-            }
-        }
-    }
-}
 
-fn split_range(s: &str) -> Option<(String, String)> {
+pub(crate) fn split_range(s: &str) -> Option<(String, String)> {
     if let Some(i) = s.find("..") {
         return Some((s[..i].to_string(), s[i + 2..].to_string()));
     }
@@ -1131,9 +1143,6 @@ fn parse_number_with_unit(s: &str) -> Option<(u64, u64)> {
     s.parse::<u64>().ok().map(|v| (v, 1))
 }
 
-fn parse_number(s: &str) -> Option<u64> {
-    parse_number_with_unit(s).map(|(v, _)| v)
-}
 
 // ------------------------------------------------------------------ attributes
 
@@ -1156,6 +1165,91 @@ const ATTR_BITS: &[(char, u32)] = &[
     ('V', 0x0200_0000), // Integrity stream
     ('X', 0x0400_0000), // No scrub data
 ];
+
+/// Size names of Everything 1.4, each up to and including its limit.
+fn eval_size(spec: &str, size: u64) -> bool {
+    let (from, to) = match spec.trim().to_lowercase().as_str() {
+        "empty" => (0, 0),
+        "tiny" => (1, 10_240),
+        "small" => (10_241, 102_400),
+        "medium" => (102_401, 1_048_576),
+        "large" => (1_048_577, 16_777_216),
+        "huge" => (16_777_217, 134_217_728),
+        "gigantic" => (134_217_729, u64::MAX),
+        _ => return eval_numeric(spec, size, Granularity::Size),
+    };
+    (from..=to).contains(&size)
+}
+
+fn eval_count(spec: &str, n: u32) -> bool {
+    eval_numeric(spec, n as u64, Granularity::Count)
+}
+
+/// Facts about the whole index that some functions need.
+#[derive(Default)]
+struct Tables {
+    /// Per dupe function: how many entries share a key.
+    dupes: HashMap<&'static str, HashMap<String, u32>>,
+    /// Folder path -> number of files and folders directly inside.
+    children: HashMap<String, (u32, u32)>,
+}
+
+fn dupe_key(kind: &str, f: &FileEntry) -> Option<String> {
+    // Files and folders are never duplicates of each other.
+    let name = f.name().to_lowercase();
+    let mark = if f.is_file { "" } else { "\\" };
+    match kind {
+        "dupe" => Some(name + mark),
+        "sizedupe" => f.is_file.then(|| f.size.to_string()),
+        "dmdupe" => Some(f.modified.to_string()),
+        _ if f.is_file => {
+            let stem = name.rfind('.').map_or(&*name, |i| &name[..i]);
+            (!stem.is_empty()).then(|| stem.to_string())
+        }
+        _ => Some(name + mark),
+    }
+}
+
+fn build_tables<T: Borrow<FileEntry>>(ast: &Node, files: &[T]) -> Tables {
+    let mut t = Tables::default();
+    for kind in ["dupe", "sizedupe", "dmdupe", "namepartdupe"] {
+        if uses(ast, &|f| f == kind) {
+            let counts = t.dupes.entry(kind).or_default();
+            for k in files.iter().filter_map(|f| dupe_key(kind, f.borrow())) {
+                *counts.entry(k).or_insert(0) += 1;
+            }
+        }
+    }
+    if uses(ast, &|f| f == "empty" || f.starts_with("child") && f.ends_with("count")) {
+        for f in files.iter().map(Borrow::borrow) {
+            let n = match t.children.get_mut(f.parent()) {
+                Some(n) => n,
+                None => t.children.entry(f.parent().to_string()).or_default(),
+            };
+            if f.is_file { n.0 += 1 } else { n.1 += 1 }
+        }
+    }
+    t
+}
+
+/// Does any term use a function the test accepts?
+fn uses(n: &Node, test: &dyn Fn(&str) -> bool) -> bool {
+    match n {
+        Node::Term(t) => t.func.as_deref().is_some_and(test),
+        Node::Or(v) | Node::And(v) => v.iter().any(|n| uses(n, test)),
+        Node::Not(b) => uses(b, test),
+    }
+}
+
+/// The smallest `count:n` in the search.
+fn count_limit(n: &Node) -> Option<usize> {
+    match n {
+        Node::Term(t) if t.func.as_deref() == Some("count") => t.text.trim().parse().ok(),
+        Node::Term(_) => None,
+        Node::Or(v) | Node::And(v) => v.iter().filter_map(count_limit).min(),
+        Node::Not(_) => None,
+    }
+}
 
 fn eval_attributes(spec: &str, attrs: u32) -> bool {
     let s = spec.trim();
@@ -1188,72 +1282,17 @@ fn eval_attributes(spec: &str, attrs: u32) -> bool {
 
 // ------------------------------------------------------------------ dates
 
-fn eval_date(spec: &str, filetime_secs: u64) -> bool {
-    let s = spec.trim();
-    if s.is_empty() {
-        return filetime_secs != 0;
+fn eval_date(spec: &str, secs: u64) -> bool {
+    thread_local! {
+        static LAST: std::cell::RefCell<(String, Option<Span>)> = const { std::cell::RefCell::new((String::new(), None)) };
     }
-    let now = now_unix();
-
-    for op in ["<=", ">=", "==", "!=", "=", "<", ">"] {
-        if let Some(rest) = s.strip_prefix(op) {
-            if let Some(ts) = parse_date_value(rest, now) {
-                return match op {
-                    "<=" => filetime_secs <= ts,
-                    ">=" => filetime_secs >= ts,
-                    "==" | "=" => filetime_secs == ts,
-                    "!=" => filetime_secs != ts,
-                    "<" => filetime_secs < ts,
-                    ">" => filetime_secs > ts,
-                    _ => false,
-                };
-            }
+    LAST.with_borrow_mut(|(text, span)| {
+        if text != spec || span.is_none() {
+            *span = dates::compile(spec, now_unix());
+            *text = spec.to_string();
         }
-    }
-
-    // Date range: `20200517..20200518` — inclusive of the whole end day.
-    if let Some((a, b)) = split_range(s) {
-        if let (Some(lo), Some(hi)) = (parse_date_value(&a, now), parse_date_value(&b, now)) {
-            return filetime_secs >= lo && filetime_secs < hi + 86400;
-        }
-        // Duration range: `1day..2days` = modified between 1 and 2 days ago.
-        if let (Some(d1), Some(d2)) = (parse_duration(&a), parse_duration(&b)) {
-            return filetime_secs >= now.saturating_sub(d2)
-                && filetime_secs <= now.saturating_sub(d1);
-        }
-    }
-
-    if let Some(dur) = parse_duration(s) {
-        return filetime_secs >= now.saturating_sub(dur);
-    }
-
-    match s.to_lowercase().as_str() {
-        "today" => return filetime_secs >= day_start(now),
-        "yesterday" => {
-            let t = day_start(now);
-            return filetime_secs >= t - 86400 && filetime_secs < t;
-        }
-        "mtd" => return filetime_secs >= month_start(now),
-        "ytd" => return filetime_secs >= year_start(now),
-        "qtd" => return filetime_secs >= quarter_start(now),
-        "unknown" => return filetime_secs == 0,
-        _ => {}
-    }
-
-    let lower = s.to_lowercase();
-    if let Some(range) = month_range(&lower, now) {
-        return filetime_secs >= range.0 && filetime_secs < range.1;
-    }
-    if let Some(range) = weekday_range(&lower, now) {
-        return filetime_secs >= range.0 && filetime_secs < range.1;
-    }
-
-    if let Some(ts) = parse_date_value(s, now) {
-        // A bare date matches that whole day.
-        return filetime_secs >= ts && filetime_secs < ts + 86400;
-    }
-
-    false
+        span.is_some_and(|s| s.contains(secs))
+    })
 }
 
 fn now_unix() -> u64 {
@@ -1263,9 +1302,6 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn day_start(ts: u64) -> u64 {
-    ts - (ts % 86400)
-}
 
 fn is_leap(y: u64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
@@ -1310,28 +1346,15 @@ fn days_from_epoch(y: u64, m: u64, d: u64) -> Option<u64> {
     }
 }
 
-fn ymd_to_unix(y: u64, m: u64, d: u64) -> Option<u64> {
+pub(crate) fn ymd_to_unix(y: u64, m: u64, d: u64) -> Option<u64> {
     days_from_epoch(y, m, d).map(|days| days * 86400)
 }
 
-fn year_start(now: u64) -> u64 {
-    let (y, _, _) = civil_from_days((now / 86400) as i64);
-    ymd_to_unix(y, 1, 1).unwrap_or(0)
-}
 
-fn month_start(now: u64) -> u64 {
-    let (y, m, _) = civil_from_days((now / 86400) as i64);
-    ymd_to_unix(y, m, 1).unwrap_or(0)
-}
 
-fn quarter_start(now: u64) -> u64 {
-    let (y, m, _) = civil_from_days((now / 86400) as i64);
-    let qm = ((m - 1) / 3) * 3 + 1;
-    ymd_to_unix(y, qm, 1).unwrap_or(0)
-}
 
 /// Howard Hinnant's civil_from_days: days since 1970-01-01 -> (y, m, d).
-fn civil_from_days(z: i64) -> (u64, u64, u64) {
+pub(crate) fn civil_from_days(z: i64) -> (u64, u64, u64) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -1344,22 +1367,14 @@ fn civil_from_days(z: i64) -> (u64, u64, u64) {
     (if m <= 2 { (y + 1) as u64 } else { y as u64 }, m, d)
 }
 
-/// Days since epoch -> weekday index (0 = Sunday).
-fn weekday_from_days(z: i64) -> u64 {
-    let z = z + 719_468;
-    ((z + 79 * ((z >= 0) as i64)) % 7) as u64
-}
 
 const MONTHS: [&str; 12] = [
     "january", "february", "march", "april", "may", "june", "july", "august",
     "september", "october", "november", "december",
 ];
 
-const WEEKDAYS: [&str; 7] = [
-    "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
-];
 
-fn month_range(lower: &str, now: u64) -> Option<(u64, u64)> {
+pub(crate) fn month_range(lower: &str, now: u64) -> Option<(u64, u64)> {
     let (cy, _, _) = civil_from_days((now / 86400) as i64);
     for (i, name) in MONTHS.iter().enumerate() {
         if lower == *name || lower == &name[..3] {
@@ -1372,31 +1387,20 @@ fn month_range(lower: &str, now: u64) -> Option<(u64, u64)> {
     None
 }
 
-fn weekday_range(lower: &str, now: u64) -> Option<(u64, u64)> {
-    for (i, name) in WEEKDAYS.iter().enumerate() {
-        if lower == *name || lower == &name[..3] {
-            let today_days = (now / 86400) as i64;
-            let today_wd = weekday_from_days(today_days);
-            // Most recent occurrence of that weekday (inclusive of today).
-            let back = (today_wd as i64 - i as i64).rem_euclid(7);
-            let start_days = today_days - back;
-            let start = ymd_to_unix_from_days(start_days)?;
-            return Some((start, start + 7 * 86400));
-        }
-    }
-    None
+/// That day of the current week.
+pub(crate) fn weekday_range(lower: &str, now: u64, first: u64) -> Option<(u64, u64)> {
+    const NAMES: [&str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    let day = NAMES.iter().position(|n| lower == *n || lower == &n[..3])? as u64;
+    // 1970-01-01 was a Thursday.
+    let today = now / 86400;
+    let week = today - (today + 4 + 7 - first) % 7;
+    let start = (week + (day + 7 - first) % 7) * 86400;
+    Some((start, start + 86400))
 }
 
-fn ymd_to_unix_from_days(days: i64) -> Option<u64> {
-    if days < 0 {
-        None
-    } else {
-        Some(days as u64 * 86400)
-    }
-}
 
 /// Relative duration: `2days`, `3months`, `4hours`, `1hour2mins5secs`.
-fn parse_duration(s: &str) -> Option<u64> {
+pub(crate) fn parse_duration(s: &str) -> Option<u64> {
     let s = s.to_lowercase();
     if s.is_empty() {
         return None;
@@ -1497,7 +1501,7 @@ fn unit_len(rest: &str) -> usize {
 }
 
 /// Parse Everything's date syntax into unix seconds.
-fn parse_date_value(s: &str, now: u64) -> Option<u64> {
+pub(crate) fn parse_date_value(s: &str, now: u64) -> Option<u64> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -1617,10 +1621,10 @@ fn parse_time(s: &str) -> Option<u64> {
 // ------------------------------------------------------------------ content
 
 fn eval_content(spec: &str, f: &FileEntry, mods: &TermMods) -> bool {
-    if !f.is_file {
-        return false;
+    if !f.is_file || spec.is_empty() {
+        return f.is_file;
     }
-    let Ok(data) = std::fs::read(&f.path) else {
+    let Ok(data) = std::fs::read(&*f.path) else {
         return false;
     };
     let case_sensitive = mods.case.unwrap_or(false);
@@ -1638,7 +1642,7 @@ fn eval_child(spec: &str, f: &FileEntry, ctx: &SearchContext) -> bool {
         return false;
     }
     let prefix = format!("{}\\", f.path);
-    let Ok(entries) = std::fs::read_dir(&f.path) else {
+    let Ok(entries) = std::fs::read_dir(&*f.path) else {
         return false;
     };
     let ctx2 = SearchContext {
@@ -1664,22 +1668,11 @@ fn eval_child(spec: &str, f: &FileEntry, ctx: &SearchContext) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::parent_of;
 
-    fn fe(name: &str, path: &str, ext: &str, size: u64, is_file: bool) -> FileEntry {
-        FileEntry {
-            path: path.to_string(),
-            name: name.to_string(),
-            extension: ext.to_string(),
-            size,
-            created: 0,
-            modified: 0,
-            accessed: 0,
-            attributes: 0x20,
-            is_file,
-            depth: path.split('\\').count() as u32,
-            parent: parent_of(path),
-        }
+    fn fe(_name: &str, path: &str, _ext: &str, size: u64, is_file: bool) -> FileEntry {
+        let mut e = FileEntry::new(path, is_file, path.split('\\').count() as u32);
+        (e.size, e.attributes) = (size, 0x20);
+        e
     }
 
     fn run(q: &str, files: &[FileEntry]) -> usize {
@@ -1741,9 +1734,11 @@ mod tests {
         let f = fe("big.bin", "C:\\big.bin", "bin", 5 * 1024 * 1024, true);
         assert_eq!(run("size:>1mb", &[f.clone()]), 1);
         assert_eq!(run("size:<1mb", &[f.clone()]), 0);
-        // size:1kb means 1024..2047
+        // Rounded up to whole units, as Everything 1.4 does.
         let k = fe("k.bin", "C:\\k.bin", "bin", 1500, true);
-        assert_eq!(run("size:1kb", &[k.clone()]), 1);
+        for (q, n) in [("size:1kb", 0), ("size:2kb", 1), ("size:1.5kb", 1), ("size:>1kb", 1), ("size:>=2kb", 1), ("size:<2kb", 0), ("size:<=2kb", 1), ("size:!2kb", 0), ("size:1kb..", 1), ("size:..1kb", 0)] {
+            assert_eq!(run(q, &[k.clone()]), n, "{q}");
+        }
         assert_eq!(run("size:1kb", &[f.clone()]), 0);
         assert_eq!(run("size:=5mb", &[f.clone()]), 1);
         assert_eq!(run("size:4mb..6mb", &[f.clone()]), 1);
@@ -1928,7 +1923,7 @@ mod tests {
     fn size_range_and_hex() {
         let f = fe("f.bin", "C:\\f.bin", "bin", 4096, true);
         assert_eq!(run("size:0x1000", &[f.clone()]), 1);
-        // 4096 rounds down to 4kb -> size:4kb matches (4096..5119).
+        // 4kb is 3073..=4096.
         assert_eq!(run("size:4kb", &[f.clone()]), 1);
         // Range 1kb..2kb = 1024..2048: 4096 is outside, 1500 is inside.
         assert_eq!(run("size:1kb..2kb", &[f.clone()]), 0);
@@ -1951,5 +1946,37 @@ mod tests {
         let ctx = SearchContext { whole_words_default: true, ..Default::default() };
         assert_eq!(search("name", &files, &ctx, 10).unwrap(), [1]);
         assert!(search("nam", &files, &ctx, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn functions_of_everything_1_4() {
+        let mut files = vec![
+            fe("", "C:", "", 0, false),
+            fe("", "C:\\full", "", 0, false),
+            fe("", "C:\\bare", "", 0, false),
+            fe("", "C:\\full\\a.txt", "", 0, true),
+            fe("", "C:\\full\\A.TXT", "", 20 << 20, true),
+            fe("", "C:\\full\\a.bmp", "", 500, true),
+        ];
+        files[3].modified = now_unix();
+        for (q, n) in [
+            ("root:", 1), ("empty:", 1), ("childcount:3", 1), ("childfoldercount:2", 1), ("childfilecount:>2", 1),
+            ("dupe:", 2), ("namepartdupe:", 3), ("size:huge", 1), ("size:empty", 1), ("size:tiny", 1),
+            ("parent:c:\\full", 3), ("infolder:C:\\full\\", 3), ("pic:", 1), ("dm:today", 1), ("dm:thisyear", 1),
+            ("wfn:a.txt", 2), ("ww:txt", 2), ("file: count:2", 2), ("folder:", 3), ("attrib:a", 6),
+        ] {
+            assert_eq!(run(q, &files), n, "{q}");
+        }
+    }
+
+    #[test]
+    fn operators_without_spaces() {
+        let files = ["C:\\kernel.exe", "C:\\kernel.txt", "C:\\a.dll"].map(|p| fe("", p, "", 2000, true));
+        for (q, n) in [
+            ("<exe|dll> kernel", 1), ("exe|dll", 2), ("kernel !<dll|exe>", 1), ("<<exe|dll> kernel>|txt", 2),
+            ("<size:>1kb kernel>", 2), ("<size:>1kb|txt>", 3), ("<size:<1kb|txt>", 1), ("!!kernel", 2), ("!<a.dll>", 2),
+        ] {
+            assert_eq!(run(q, &files), n, "{q}");
+        }
     }
 }

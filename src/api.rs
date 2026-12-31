@@ -5,9 +5,10 @@
 //! Difference: `path=1` selects the path column here; full-path matching is
 //! `match_path=1`.
 
-use crate::index::{FILETIME_TO_UNIX_EPOCH, FileEntry, FileIndex, SortKey};
+use crate::index::{FILETIME_TO_UNIX_EPOCH, FileEntry, FileIndex, SortKey, sort_positions};
 use crate::query::{SearchContext, search};
 use anyhow::{Result, anyhow};
+use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 /// Result count when a request names none (voidtools default).
@@ -67,6 +68,10 @@ const SORT_NAMES: [(&str, SortKey); 9] = [
     ("attributes", SortKey::Attributes),
     ("parent", SortKey::Parent),
 ];
+
+pub fn sort_name(key: SortKey) -> &'static str {
+    SORT_NAMES.iter().find(|(_, k)| *k == key).map_or("name", |(n, _)| n)
+}
 
 /// `size`, `date-modified`, `size-descending` -> key and direction.
 pub fn parse_sort(s: &str) -> Result<(SortKey, bool)> {
@@ -143,14 +148,27 @@ impl Request {
             "created": self.columns.created, "modified": self.columns.modified,
         });
         if let Some(k) = self.sort {
-            v["sort"] = json!(SORT_NAMES.iter().find(|(_, s)| *s == k).map(|(n, _)| *n));
+            v["sort"] = json!(sort_name(k));
         }
         v
     }
 }
 
+/// `1234567` -> `1,234,567`
+pub fn group_digits(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::with_capacity(d.len() + d.len() / 3);
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Total number of matches, and the requested window of them.
-pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<FileEntry>)> {
+pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<Arc<FileEntry>>)> {
     let ctx = SearchContext {
         match_path_default: r.match_path,
         whole_words_default: r.whole_word,
@@ -158,12 +176,14 @@ pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<FileEntry>)> {
         regex_default: r.regex,
         ..Default::default()
     };
+    // In regex mode the whole text is one pattern, spaces and all.
+    let search_text = if r.regex && !r.search.contains('"') { format!("\"{}\"", r.search) } else { r.search.clone() };
     let within = r.within.replace('/', "\\").trim_end_matches('\\').to_lowercase();
     index.with_entries(|files| {
         let mut hits = if r.search.trim().is_empty() {
             (0..files.len()).collect()
         } else {
-            search(&r.search, files, &ctx, usize::MAX)?
+            search(&search_text, files, &ctx, usize::MAX)?
         };
         if !within.is_empty() {
             hits.retain(|&i| {
@@ -172,17 +192,16 @@ pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<FileEntry>)> {
             });
         }
         if let Some(key) = r.sort {
-            match key {
-                SortKey::Name => hits.sort_by_cached_key(|&i| files[i].name.to_lowercase()),
-                SortKey::FullPath => hits.sort_by_cached_key(|&i| files[i].path.to_lowercase()),
-                SortKey::Parent => hits.sort_by_cached_key(|&i| files[i].parent.to_lowercase()),
-                SortKey::Extension => hits.sort_by(|&a, &b| files[a].extension.cmp(&files[b].extension)),
-                SortKey::Size => hits.sort_by_key(|&i| files[i].size),
-                SortKey::Created => hits.sort_by_key(|&i| files[i].created),
-                SortKey::Modified => hits.sort_by_key(|&i| files[i].modified),
-                SortKey::Accessed => hits.sort_by_key(|&i| files[i].accessed),
-                SortKey::Attributes => hits.sort_by_key(|&i| files[i].attributes),
+            // Few hits: sort them. Many: pick them out of the cached full order.
+            let mut p: Vec<u32> = hits.iter().map(|&i| i as u32).collect();
+            if p.len() < 20_000 {
+                sort_positions(&mut p, files, key);
+            } else {
+                let mut hit = vec![false; files.len()];
+                p.iter().for_each(|&i| hit[i as usize] = true);
+                p = index.order(key, files).iter().copied().filter(|&i| hit[i as usize]).collect();
             }
+            hits = p.into_iter().map(|i| i as usize).collect();
             if !r.ascending {
                 hits.reverse();
             }
@@ -194,7 +213,7 @@ pub fn find(index: &FileIndex, r: &Request) -> Result<(usize, Vec<FileEntry>)> {
 
 /// voidtools JSON result object: sizes and FILETIME dates are strings, `path`
 /// is the parent folder.
-pub fn render(total: usize, entries: &[FileEntry], c: Columns) -> Value {
+pub fn render(total: usize, entries: &[Arc<FileEntry>], c: Columns) -> Value {
     let filetime = |unix: u64| match unix {
         0 => String::new(),
         t => (t * 10_000_000 + FILETIME_TO_UNIX_EPOCH).to_string(),
@@ -204,9 +223,9 @@ pub fn render(total: usize, entries: &[FileEntry], c: Columns) -> Value {
         .map(|e| {
             let mut m = Map::new();
             m.insert("type".into(), json!(if e.is_file { "file" } else { "folder" }));
-            m.insert("name".into(), json!(e.name));
+            m.insert("name".into(), json!(e.name()));
             if c.path {
-                m.insert("path".into(), json!(e.parent));
+                m.insert("path".into(), json!(e.parent()));
             }
             if c.size {
                 m.insert("size".into(), json!(if e.is_file { e.size.to_string() } else { String::new() }));
@@ -236,17 +255,17 @@ pub mod tests {
     pub fn sample() -> FileIndex {
         let idx = FileIndex::new();
         for (path, size) in [("F:\\a\\Report.txt", 30), ("F:\\a\\report old.txt", 10), ("F:\\b\\reporter.md", 20)] {
-            let mut e = FileEntry::new(path.into(), true, 2);
+            let mut e = FileEntry::new(path, true, 2);
             e.size = size;
             e.modified = 1_767_225_600;
             idx.upsert(e);
         }
-        idx.upsert(FileEntry::new("F:\\a".into(), false, 1));
+        idx.upsert(FileEntry::new("F:\\a", false, 1));
         idx
     }
 
     fn names(r: &Request) -> Vec<String> {
-        find(&sample(), r).unwrap().1.into_iter().map(|e| e.name).collect()
+        find(&sample(), r).unwrap().1.iter().map(|e| e.name().to_string()).collect()
     }
 
     fn req(pairs: &[(&str, &str)]) -> Request {

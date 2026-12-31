@@ -1,17 +1,64 @@
-//! `Everything.ini`: settings and startup options.
+//! `Findwren.ini`: settings and startup options. The first run takes over the
+//! settings of an installed voidtools Everything (read only).
 
+use crate::index::SortKey;
 use anyhow::{Context, Result, anyhow};
+use crate::api::sort_name;
 use std::path::{Path, PathBuf};
 
-const SECTION: &str = "[Everything]";
+const SECTION: &str = "[Findwren]";
+
+/// A result list column. The order in `Config::columns` is the display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Column {
+    pub key: SortKey,
+    pub width: i32,
+    pub visible: bool,
+}
+
+fn default_columns() -> Vec<Column> {
+    let c = |key, width, visible| Column { key, width, visible };
+    vec![
+        c(SortKey::Name, 384, true),
+        c(SortKey::Parent, 384, true),
+        c(SortKey::Size, 144, true),
+        c(SortKey::Modified, 229, true),
+        c(SortKey::Extension, 144, false),
+        c(SortKey::Created, 229, false),
+        c(SortKey::Accessed, 229, false),
+        c(SortKey::Attributes, 105, false),
+    ]
+}
+
+/// `name:384:1|parent:384:1|...`; columns left out keep their defaults.
+fn parse_columns(v: &str) -> Result<Vec<Column>> {
+    let mut out: Vec<Column> = Vec::new();
+    for c in list(v) {
+        let mut f = c.split(':');
+        let (Some(k), Some(w), Some(on)) = (f.next(), f.next(), f.next()) else {
+            return Err(anyhow!("bad column `{c}`"));
+        };
+        let key = crate::api::parse_sort(k)?.0;
+        if out.iter().all(|o| o.key != key) {
+            out.push(Column { key, width: number::<i32>("columns", w)?.clamp(20, 4000), visible: flag("columns", on)? });
+        }
+    }
+    let missing = default_columns().into_iter().filter(|d| out.iter().all(|o| o.key != d.key)).collect::<Vec<_>>();
+    out.extend(missing.into_iter().map(|c| Column { visible: false, ..c }));
+    Ok(out)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Folders or volumes to index (`|` separated in the file).
     pub roots: Vec<PathBuf>,
     pub exclude: Vec<String>,
-    /// Index file to load at startup; empty builds a fresh index.
+    /// Where the index is kept between runs.
     pub index_file: PathBuf,
+    /// `folders` and `exclude_folders` the stored index was made for.
+    pub indexed: String,
+    /// Restart the window elevated, which direct MFT access needs.
+    pub run_as_admin: bool,
     pub use_mft: bool,
     pub http_server_enabled: bool,
     pub http_server_port: u16,
@@ -24,8 +71,23 @@ pub struct Config {
     pub match_path: bool,
     pub match_regex: bool,
     pub max_results: usize,
+    /// Position and size of the window; x = -1 lets Windows place it.
+    pub window_x: i32,
+    pub window_y: i32,
     pub window_wide: i32,
     pub window_high: i32,
+    pub maximized: bool,
+    pub ontop: bool,
+    pub run_in_background: bool,
+    pub show_tray_icon: bool,
+    pub status_bar_visible: bool,
+    pub show_highlighted_search_terms: bool,
+    pub zoom: i32,
+    pub sort: SortKey,
+    pub sort_ascending: bool,
+    pub columns: Vec<Column>,
+    /// Name and search text.
+    pub bookmarks: Vec<(String, String)>,
     /// Keys we do not know, kept when saving.
     unknown: Vec<(String, String)>,
 }
@@ -35,7 +97,9 @@ impl Default for Config {
         Self {
             roots: vec![PathBuf::from("C:\\")],
             exclude: Vec::new(),
-            index_file: PathBuf::new(),
+            index_file: app_folder("LOCALAPPDATA").join("Findwren.db"),
+            indexed: String::new(),
+            run_as_admin: true,
             use_mft: true,
             http_server_enabled: false,
             http_server_port: crate::http::DEFAULT_PORT,
@@ -47,11 +111,29 @@ impl Default for Config {
             match_path: false,
             match_regex: false,
             max_results: 100,
-            window_wide: 900,
-            window_high: 500,
+            window_x: -1,
+            window_y: -1,
+            window_wide: 1189,
+            window_high: 993,
+            maximized: false,
+            ontop: false,
+            run_in_background: true,
+            show_tray_icon: true,
+            status_bar_visible: true,
+            show_highlighted_search_terms: true,
+            zoom: 0,
+            sort: SortKey::Name,
+            sort_ascending: true,
+            columns: default_columns(),
+            bookmarks: Vec::new(),
             unknown: Vec::new(),
         }
     }
+}
+
+/// `Findwren` inside a per-user folder given by an environment variable.
+fn app_folder(var: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_default().join("Findwren")
 }
 
 fn number<T: std::str::FromStr>(key: &str, v: &str) -> Result<T> {
@@ -79,6 +161,8 @@ impl Config {
             ("folders", roots.join("|")),
             ("exclude_folders", self.exclude.join("|")),
             ("index_file", self.index_file.to_string_lossy().into_owned()),
+            ("indexed", self.indexed.clone()),
+            ("run_as_admin", b(self.run_as_admin)),
             ("use_mft", b(self.use_mft)),
             ("http_server_enabled", b(self.http_server_enabled)),
             ("http_server_port", self.http_server_port.to_string()),
@@ -90,9 +174,29 @@ impl Config {
             ("match_path", b(self.match_path)),
             ("match_regex", b(self.match_regex)),
             ("max_results", self.max_results.to_string()),
+            ("window_x", self.window_x.to_string()),
+            ("window_y", self.window_y.to_string()),
             ("window_wide", self.window_wide.to_string()),
             ("window_high", self.window_high.to_string()),
+            ("maximized", b(self.maximized)),
+            ("ontop", b(self.ontop)),
+            ("run_in_background", b(self.run_in_background)),
+            ("show_tray_icon", b(self.show_tray_icon)),
+            ("status_bar_visible", b(self.status_bar_visible)),
+            ("show_highlighted_search_terms", b(self.show_highlighted_search_terms)),
+            ("zoom", self.zoom.to_string()),
+            ("sort", sort_name(self.sort).into()),
+            ("sort_ascending", b(self.sort_ascending)),
+            (
+                "columns",
+                self.columns
+                    .iter()
+                    .map(|c| format!("{}:{}:{}", sort_name(c.key), c.width, c.visible as u8))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            ),
         ];
+        out.extend(self.bookmarks.iter().map(|(n, s)| ("bookmark", format!("{n}\t{s}"))));
         out.extend(self.unknown.iter().map(|(k, v)| (k.as_str(), v.clone())));
         out
     }
@@ -115,8 +219,26 @@ impl Config {
             "match_path" => self.match_path = flag(key, v)?,
             "match_regex" => self.match_regex = flag(key, v)?,
             "max_results" => self.max_results = number(key, v)?,
+            "indexed" => self.indexed = v.to_string(),
+            "run_as_admin" => self.run_as_admin = flag(key, v)?,
+            "window_x" => self.window_x = number(key, v)?,
+            "window_y" => self.window_y = number(key, v)?,
             "window_wide" => self.window_wide = number(key, v)?,
             "window_high" => self.window_high = number(key, v)?,
+            "maximized" => self.maximized = flag(key, v)?,
+            "ontop" => self.ontop = flag(key, v)?,
+            "run_in_background" => self.run_in_background = flag(key, v)?,
+            "show_tray_icon" => self.show_tray_icon = flag(key, v)?,
+            "status_bar_visible" => self.status_bar_visible = flag(key, v)?,
+            "show_highlighted_search_terms" => self.show_highlighted_search_terms = flag(key, v)?,
+            "zoom" => self.zoom = number::<i32>(key, v)?.clamp(-6, 27),
+            "sort" => self.sort = crate::api::parse_sort(v)?.0,
+            "sort_ascending" => self.sort_ascending = flag(key, v)?,
+            "columns" => self.columns = parse_columns(v)?,
+            "bookmark" => {
+                let (n, s) = v.split_once('\t').unwrap_or((v, v));
+                self.bookmarks.push((n.into(), s.into()));
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -151,10 +273,99 @@ impl Config {
         s
     }
 
-    /// `%APPDATA%\everything-rs\Everything.ini`
+    /// `%APPDATA%\Findwren\Findwren.ini`
     pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
-        base.join("everything-rs").join("Everything.ini")
+        app_folder("APPDATA").join("Findwren.ini")
+    }
+
+    /// What an index must have been built for to be reusable.
+    pub fn index_scope(&self) -> String {
+        let roots: Vec<_> = self.roots.iter().map(|r| r.to_string_lossy()).collect();
+        format!("{}>{}", roots.join("|"), self.exclude.join("|"))
+    }
+
+    /// The settings at the default path; a first run imports Everything's.
+    pub fn load_or_import() -> Result<Self> {
+        let path = Self::default_path();
+        let theirs = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Everything\\Everything.ini"));
+        match theirs.filter(|_| !path.exists()).and_then(|t| std::fs::read(t).ok()) {
+            Some(b) => Ok(Self::import_everything(&String::from_utf8_lossy(&b))),
+            None => Self::load(&path),
+        }
+    }
+
+    /// Volumes, folders, match options, sort, columns and window of an
+    /// Everything 1.4 INI.
+    pub fn import_everything(text: &str) -> Self {
+        let get = |k: &str| {
+            text.lines().find_map(|l| l.trim().split_once('=').filter(|(n, _)| *n == k).map(|(_, v)| v.trim()))
+        };
+        let quoted = |k: &str| -> Vec<String> {
+            let v = get(k).unwrap_or("");
+            v.split('"').skip(1).step_by(2).filter(|s| !s.is_empty()).map(|s| s.replace("\\\\", "\\")).collect()
+        };
+        let mut c = Self::default();
+        let mut on = |keys: &[&str]| {
+            for k in keys {
+                if let Some(v) = get(k) {
+                    let _ = c.set(k, v);
+                }
+            }
+        };
+        on(&["match_case", "match_whole_word", "match_path", "match_regex", "window_x", "window_y", "window_wide",
+            "window_high", "maximized", "ontop", "run_in_background", "show_tray_icon", "status_bar_visible",
+            "show_highlighted_search_terms", "sort_ascending"]);
+        let sort = match get("sort").unwrap_or("Name") {
+            "Path" => SortKey::Parent,
+            "Size" => SortKey::Size,
+            "Extension" => SortKey::Extension,
+            "Date Modified" => SortKey::Modified,
+            "Date Created" => SortKey::Created,
+            "Date Accessed" => SortKey::Accessed,
+            "Attributes" => SortKey::Attributes,
+            _ => SortKey::Name,
+        };
+        c.sort = sort;
+
+        let includes: Vec<&str> = get("ntfs_volume_includes").unwrap_or("").split(',').collect();
+        let volumes = quoted("ntfs_volume_paths");
+        let mut roots: Vec<PathBuf> = volumes
+            .iter()
+            .enumerate()
+            .filter(|(i, v)| includes.get(*i).is_none_or(|n| *n != "0") && v.ends_with(':'))
+            .map(|(_, v)| PathBuf::from(format!("{v}\\")))
+            .collect();
+        roots.extend(quoted("folders").into_iter().map(PathBuf::from));
+        if !roots.is_empty() {
+            c.roots = roots;
+        }
+        if get("exclude_list_enabled") != Some("0") {
+            c.exclude = quoted("exclude_folders");
+        }
+
+        let names = [
+            (SortKey::Name, "name"),
+            (SortKey::Parent, "path"),
+            (SortKey::Size, "size"),
+            (SortKey::Extension, "extension"),
+            (SortKey::Modified, "last_write_time"),
+            (SortKey::Created, "creation_time"),
+            (SortKey::Accessed, "date_accessed"),
+            (SortKey::Attributes, "attribute"),
+        ];
+        let part = |n: &str, p: &str| get(&format!("{n}_column_{p}")).and_then(|v| v.parse::<i32>().ok());
+        let mut columns: Vec<(i32, Column)> = Vec::new();
+        for (key, n) in names {
+            let d = default_columns().into_iter().find(|d| d.key == key).expect("every key has a default");
+            let visible = part(n, "visible").map_or(d.visible, |v| v != 0);
+            let width = part(n, "width").unwrap_or(d.width).clamp(20, 4000);
+            // Hidden columns keep stale positions: put them last.
+            let pos = part(n, "pos").unwrap_or(99) + if visible { 0 } else { 100 };
+            columns.push((pos, Column { key, width, visible }));
+        }
+        columns.sort_by_key(|(p, _)| *p);
+        c.columns = columns.into_iter().map(|(_, c)| c).collect();
+        c
     }
 
     /// Defaults when the file does not exist.
@@ -197,7 +408,7 @@ mod tests {
 
     #[test]
     fn parses_and_keeps_unknown_keys() {
-        let text = "\u{feff}; note\r\n[Everything]\r\nfolders=C:\\|D:\\my files\r\nhttp_server_enabled=1\r\nhttp_server_port = 8080\r\nfuture_key=x=y\r\n";
+        let text = "\u{feff}; note\r\n[Findwren]\r\nfolders=C:\\|D:\\my files\r\nhttp_server_enabled=1\r\nhttp_server_port = 8080\r\nfuture_key=x=y\r\n";
         let (c, problems) = Config::parse(text);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(c.roots, [PathBuf::from("C:\\"), PathBuf::from("D:\\my files")]);
@@ -215,17 +426,35 @@ mod tests {
 
     #[test]
     fn file_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("evrs-ini-{}", std::process::id()));
-        let path = dir.join("Everything.ini");
+        let dir = std::env::temp_dir().join(format!("findwren-ini-{}", std::process::id()));
+        let path = dir.join("Findwren.ini");
         assert_eq!(Config::load(&path).unwrap(), Config::default());
         let mut c = Config::default();
-        for (k, v) in [("exclude_folders", "C:\\Windows|C:\\Temp"), ("match_case", "1"), ("max_results", "7"), ("index_file", "F:\\x.evi")] {
+        for (k, v) in [("exclude_folders", "C:\\Windows|C:\\Temp"), ("match_case", "1"), ("max_results", "7"), ("index_file", "F:\\x.db"), ("sort", "size"), ("columns", "size:90:1|name:200:1")] {
             assert!(c.set(k, v).unwrap());
         }
+        c.bookmarks = vec![("Big = files".into(), "size:>1gb".into())];
+        assert_eq!((c.columns[0].key, c.columns.len()), (SortKey::Size, 8));
         assert!(!c.set("no_such_key", "1").unwrap());
         c.save(&path).unwrap();
-        assert!(std::fs::read_to_string(&path).unwrap().starts_with("[Everything]\r\n"));
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("[Findwren]\r\n"));
         assert_eq!(Config::load(&path).unwrap(), c);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn imports_an_everything_ini() {
+        let c = Config::import_everything(
+            "; note\r\n[Everything]\r\nwindow_wide=1000\r\nmatch_case=1\r\nrun_in_background=1\r\nsort=Size\r\nsort_ascending=0\r\n\
+             ntfs_volume_paths=\"C:\",\"D:\"\r\nntfs_volume_includes=1,0\r\nfolders=\"E:\\\\data\"\r\nexclude_folders=\"C:\\\\Temp\"\r\n\
+             name_column_pos=0\r\nsize_column_visible=1\r\nsize_column_pos=1\r\nsize_column_width=77\r\n\
+             path_column_visible=1\r\npath_column_pos=2\r\nlast_write_time_column_visible=0\r\nhttp_server_port=80\r\n",
+        );
+        assert_eq!(c.roots, [PathBuf::from("C:\\"), PathBuf::from("E:\\data")]);
+        assert_eq!(c.exclude, ["C:\\Temp"]);
+        assert_eq!((c.sort, c.sort_ascending, c.window_wide, c.match_case), (SortKey::Size, false, 1000, true));
+        let shown: Vec<_> = c.columns.iter().filter(|c| c.visible).map(|c| (c.key, c.width)).collect();
+        assert_eq!(shown, [(SortKey::Name, 384), (SortKey::Size, 77), (SortKey::Parent, 384)]);
+        assert_eq!(c.http_server_port, 3030, "their ports stay theirs");
     }
 }
