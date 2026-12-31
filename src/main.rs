@@ -3,11 +3,10 @@
 
 use findwren::config::Config;
 use findwren::gui::{self, Launch};
-use findwren::{pipe, shell};
+use findwren::{helper, pipe, shell};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
-use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::{PCWSTR, w};
 
 /// Options may start with `-` or `/`. A bare argument is a search, or a folder
@@ -26,7 +25,6 @@ fn parse(args: &[String]) -> (Launch, Option<PathBuf>) {
             "startup" => l.hidden = true,
             "newwindow" | "new-window" => l.new_window = true,
             "exit" | "quit" => l.exit = true,
-            "elevated" => l.elevated = true,
             _ if Path::new(a).is_dir() => l.search = Some(format!("\"{}\\\" ", a.trim_end_matches('\\'))),
             _ => l.search = Some(a.clone()),
         }
@@ -34,19 +32,13 @@ fn parse(args: &[String]) -> (Launch, Option<PathBuf>) {
     (l, config)
 }
 
-/// Start again with administrator rights. False when that was refused.
-fn restart_elevated(args: &[String]) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let quoted: Vec<String> = args.iter().map(|a| format!("\"{}\"", a.replace('"', "\\\""))).collect();
-    let (exe, args) = (shell::wide(&exe.to_string_lossy()), shell::wide(&format!("-elevated {}", quoted.join(" "))));
-    let r = unsafe {
-        ShellExecuteW(None, w!("runas"), PCWSTR(exe.as_ptr()), PCWSTR(args.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
-    };
-    r.0 as usize > 32
-}
-
 fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [switch, letters, pid] = &args[..] {
+        if switch == helper::SWITCH {
+            return helper::lend(letters, pid.parse()?);
+        }
+    }
     let (launch, config) = parse(&args);
 
     // One instance: hand the request over and leave.
@@ -66,10 +58,6 @@ fn run() -> anyhow::Result<()> {
         Some(p) => Config::load(p)?,
         None => Config::load_or_import()?,
     };
-    let admin = unsafe { IsUserAnAdmin() }.as_bool();
-    if cfg.run_as_admin && cfg.use_mft && !admin && !launch.elevated && restart_elevated(&args) {
-        return Ok(());
-    }
     gui::run(cfg, config.unwrap_or_else(Config::default_path), launch)
 }
 

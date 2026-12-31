@@ -6,6 +6,7 @@ pub mod config;
 pub mod dates;
 pub mod etp;
 pub mod gui;
+pub mod helper;
 pub mod http;
 pub mod index;
 pub mod ntfs;

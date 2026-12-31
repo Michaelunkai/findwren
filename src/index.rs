@@ -339,8 +339,9 @@ impl FileIndex {
         delta
     }
 
-    /// Apply a watcher batch. The file system is the source of truth: paths
-    /// reported as added that no longer exist are removed.
+    /// Apply a watcher batch. The file system is the source of truth: records
+    /// may be old, so a path reported as deleted can exist again and the other
+    /// way round.
     pub fn apply_batch(&self, batch: &ChangeBatch) -> Delta {
         if batch.rescan {
             // Not the configured roots: an index loaded from disk has none.
@@ -350,14 +351,14 @@ impl FileIndex {
             return Delta { rebuilt, ..Default::default() };
         }
         let exclude = lower_excludes(&self.inner.read().unwrap().exclude);
-        let mut removed = batch.removed.clone();
-        let mut added = Vec::new();
-        for p in &batch.added {
+        let (mut removed, mut added) = (Vec::new(), Vec::new());
+        let mut done: HashSet<&str> = HashSet::new();
+        for p in batch.removed.iter().chain(&batch.added).filter(|p| done.insert(p)) {
             if ancestors(p).any(|a| is_excluded(a, &exclude)) {
                 continue;
             }
-            match find_path(p) {
-                Some(raw) => {
+            match look_up(p) {
+                Lookup::Found(raw) => {
                     // A folder that was moved in arrives without events for its contents.
                     let new_folder = raw.is_dir && !raw.is_junction() && self.get(p).is_none();
                     let e = raw.into_entry(depth_of(p));
@@ -366,7 +367,21 @@ impl FileIndex {
                     }
                     added.push(e);
                 }
-                None => removed.push(p.clone()),
+                Lookup::Missing => removed.push(p.clone()),
+                // The volume still tells what we may not see in the folder.
+                Lookup::Denied => {
+                    let Some(&(letter, frn, attributes)) = batch.seen.get(p) else {
+                        if batch.removed.contains(p) {
+                            removed.push(p.clone());
+                        }
+                        continue;
+                    };
+                    match ntfs::Volume::open(letter).ok().map(|v| v.record(frn)) {
+                        Some(Some(m)) => added.push(from_record(p.as_str(), attributes, &m, depth_of(p))),
+                        Some(None) => removed.push(p.clone()),
+                        None => {}
+                    }
+                }
             }
         }
         self.apply_changes(&removed, added)
@@ -691,11 +706,41 @@ fn enumerate_dir(dir: &str) -> Result<Vec<RawEntry>> {
     Ok(out)
 }
 
-/// Current metadata of one path, None when it does not exist.
-fn find_path(path: &str) -> Option<RawEntry> {
-    let mut out = None;
-    find_each(&verbatim(path), |fd| out = Some(RawEntry::new(path.to_string(), fd))).ok()?;
-    out
+enum Lookup {
+    Found(RawEntry),
+    Missing,
+    /// It may exist, but this process cannot look into the folder.
+    Denied,
+}
+
+/// Current metadata of one path.
+fn look_up(path: &str) -> Lookup {
+    const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+    let mut out = Lookup::Missing;
+    let name = parent_of(path).len() + 1;
+    let found = find_each(&verbatim(path), |fd| {
+        // Windows also finds other capitals and short names: not this entry.
+        if path.get(name..).is_none_or(|n| n == wide_to_string(&fd.cFileName)) {
+            out = Lookup::Found(RawEntry::new(path.to_string(), fd));
+        }
+    });
+    match found {
+        Err(e) if e.downcast_ref::<windows::core::Error>().is_some_and(|e| e.code().0 == E_ACCESSDENIED) => Lookup::Denied,
+        _ => out,
+    }
+}
+
+/// An entry from an MFT file record.
+fn from_record(path: impl Into<Arc<str>>, attributes: u32, m: &ntfs::Meta, depth: u32) -> FileEntry {
+    let is_dir = attributes & ntfs::FILE_ATTRIBUTE_DIRECTORY != 0;
+    FileEntry {
+        size: if is_dir { 0 } else { m.size },
+        created: ticks_to_unix(m.created),
+        modified: ticks_to_unix(m.modified),
+        accessed: ticks_to_unix(m.accessed),
+        attributes,
+        ..FileEntry::new(path, !is_dir, depth)
+    }
 }
 
 fn find_each(pattern: &str, mut sink: impl FnMut(&WIN32_FIND_DATAW)) -> Result<()> {
@@ -836,7 +881,6 @@ fn assemble(
             continue;
         }
         let known = mft.get(r.frn);
-        let is_dir = r.attributes & ntfs::FILE_ATTRIBUTE_DIRECTORY != 0;
         let (record, parent) = (r.frn & ntfs::FRN_MASK, r.parent_frn & ntfs::FRN_MASK);
         let others = links.get(&record).into_iter().flatten().copied();
         let others = others.filter(|&(p, n)| (p, n) != (parent, r.name.as_str()));
@@ -851,17 +895,11 @@ fn assemble(
             };
             let path = format!("{dir}\\{name}");
             let mut e = match known {
-                Some(m) => FileEntry {
-                    size: if is_dir { 0 } else { m.size },
-                    created: ticks_to_unix(m.created),
-                    modified: ticks_to_unix(m.modified),
-                    accessed: ticks_to_unix(m.accessed),
-                    ..FileEntry::new(path, !is_dir, 0)
-                },
+                Some(m) => from_record(path, r.attributes, m, 0),
                 // Created or replaced between the two passes.
-                None => match find_path(&path) {
-                    Some(raw) => raw.into_entry(0),
-                    None => continue,
+                None => match look_up(&path) {
+                    Lookup::Found(raw) => raw.into_entry(0),
+                    _ => continue,
                 },
             };
             e.attributes = r.attributes;
@@ -1215,6 +1253,12 @@ mod tests {
         assert!(idx.get(&p("gone.txt")).is_none(), "vanished path must be dropped");
         assert_eq!(idx.get(&p("sub\\x.txt")).expect("contents of a new folder").size, 5);
         assert!(idx.apply_batch(&batch).is_empty(), "nothing changed the second time");
+        let old = ChangeBatch { removed: vec![p("sub")], ..Default::default() };
+        assert!(idx.apply_batch(&old).is_empty(), "an outdated deletion must not touch what exists");
+        std::fs::rename(dir.join("sub\\x.txt"), dir.join("sub\\X.txt")).unwrap();
+        let case = ChangeBatch { removed: vec![p("sub\\x.txt")], added: vec![p("sub\\X.txt")], ..Default::default() };
+        idx.apply_batch(&case);
+        assert!(idx.get(&p("sub\\x.txt")).is_none() && idx.get(&p("sub\\X.txt")).is_some(), "only capitals changed");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

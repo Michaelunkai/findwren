@@ -57,7 +57,7 @@ pub struct Config {
     pub index_file: PathBuf,
     /// `folders` and `exclude_folders` the stored index was made for.
     pub indexed: String,
-    /// Restart the window elevated, which direct MFT access needs.
+    /// Let an elevated helper open NTFS volumes for direct access.
     pub run_as_admin: bool,
     pub use_mft: bool,
     pub http_server_enabled: bool,

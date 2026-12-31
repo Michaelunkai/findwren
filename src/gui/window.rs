@@ -9,10 +9,11 @@ use crate::shell::{self, MenuChoice, wide};
 use crate::watcher::ChangeBatch;
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::Dialogs::*;
@@ -23,6 +24,8 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 const WM_FOUND: u32 = WM_APP + 10;
 const REFRESH_TIMER: usize = 1;
+/// Restoring more selected rows than this after a live change would be felt.
+const MAX_RESELECT: usize = 20_000;
 /// Live changes are shown at most once per second.
 const REFRESH_MS: u32 = 1000;
 /// Menu order of the sort commands.
@@ -49,8 +52,12 @@ pub enum Job {
 struct Found {
     number: u64,
     refresh: bool,
-    rows: Result<Vec<Arc<FileEntry>>, String>,
+    rows: Result<Rows, String>,
+    took: Duration,
 }
+
+/// A complete result, shared by the window and its worker.
+type Rows = Arc<Vec<Arc<FileEntry>>>;
 
 struct Window {
     hwnd: HWND,
@@ -59,7 +66,7 @@ struct Window {
     status: HWND,
     jobs: Sender<Job>,
     number: Cell<u64>,
-    rows: RefCell<Vec<Arc<FileEntry>>>,
+    rows: RefCell<Rows>,
     terms: RefCell<Vec<String>>,
     icons: RefCell<shell::Icons>,
     /// Keys of the list's columns, in insertion order.
@@ -67,9 +74,17 @@ struct Window {
     fonts: Cell<(HFONT, HFONT)>,
     filter: Cell<usize>,
     refresh_pending: Cell<bool>,
+    /// How long the last search or update ran.
+    took: Cell<Duration>,
     /// Style and placement to return to from fullscreen.
     fullscreen: Cell<Option<(isize, WINDOWPLACEMENT)>>,
     focus: Cell<HWND>,
+    /// Set while we change many rows ourselves: no status update per row.
+    quiet: Cell<bool>,
+    /// A live update waits for a huge selection to end.
+    postponed: Cell<bool>,
+    /// Old and new path of a file just renamed here: it stays selected.
+    renamed: RefCell<Option<(String, String)>>,
 }
 
 pub fn dpi() -> i32 {
@@ -165,8 +180,12 @@ pub fn create(search: Option<&str>) -> Result<()> {
             fonts: Cell::new((HFONT::default(), HFONT::default())),
             filter: Cell::new(0),
             refresh_pending: Cell::new(false),
+            took: Cell::new(Duration::ZERO),
             fullscreen: Cell::new(None),
             focus: Cell::new(edit),
+            renamed: Default::default(),
+            quiet: Cell::new(false),
+            postponed: Cell::new(false),
         });
         window.build_columns(&cfg.columns);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(window) as isize);
@@ -227,7 +246,7 @@ fn window_of(hwnd: HWND) -> Option<&'static Window> {
 
 fn search_worker(jobs: Receiver<Job>, target: isize, app: &'static App) {
     // The last complete result and the changes since.
-    let mut last: Option<(Request, Vec<Arc<FileEntry>>)> = None;
+    let mut last: Option<(Request, Rows)> = None;
     let mut deltas: Vec<Arc<Delta>> = Vec::new();
     while let Ok(first) = jobs.recv() {
         let mut wanted: Option<(u64, Option<Request>)> = None;
@@ -249,6 +268,7 @@ fn search_worker(jobs: Receiver<Job>, target: isize, app: &'static App) {
         if !app.ready.load(Ordering::Acquire) {
             continue; // WM_INDEX_READY repeats the search
         }
+        let start = Instant::now();
         let refresh = request.is_none();
         let known = last.take();
         let updated = match (&request, &known) {
@@ -263,13 +283,13 @@ fn search_worker(jobs: Receiver<Job>, target: isize, app: &'static App) {
         };
         deltas.clear();
         let rows = match updated {
-            Some(rows) => Ok(rows),
-            None => api::find(&app.index, &request).map(|(_, r)| r).map_err(|e| e.to_string()),
+            Some(rows) => Ok(Arc::new(rows)),
+            None => api::find(&app.index, &request).map(|(_, r)| Arc::new(r)).map_err(|e| e.to_string()),
         };
         if let Ok(rows) = &rows {
-            last = Some((request, rows.clone()));
+            last = Some((request, Arc::clone(rows)));
         }
-        let found = Box::into_raw(Box::new(Found { number, refresh, rows }));
+        let found = Box::into_raw(Box::new(Found { number, refresh, rows, took: start.elapsed() }));
         if unsafe { PostMessageW(Some(HWND(target as *mut _)), WM_FOUND, WPARAM(0), LPARAM(found as isize)) }.is_err() {
             drop(unsafe { Box::from_raw(found) });
         }
@@ -320,10 +340,11 @@ impl Window {
         if f.number != self.number.get() {
             return;
         }
+        self.took.set(f.took);
         let rows = match f.rows {
             Ok(r) => r,
             Err(e) => {
-                self.rows.borrow_mut().clear();
+                *self.rows.borrow_mut() = Rows::default();
                 send(self.list, LVM_SETITEMCOUNT, 0, 0);
                 self.set_status(&e);
                 return;
@@ -339,34 +360,66 @@ impl Window {
         }
         let same = {
             let old = self.rows.borrow();
-            old.len() == rows.len() && old.iter().zip(&rows).all(|(a, b)| Arc::ptr_eq(a, b))
+            old.len() == rows.len() && old.iter().zip(rows.iter()).all(|(a, b)| Arc::ptr_eq(a, b))
         };
         if same || self.renaming() {
             return;
         }
-        let selected: HashSet<String> = self.selection().into_iter().collect();
+        let chosen = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) as usize;
+        let all = chosen > 0 && chosen == self.rows.borrow().len();
+        if chosen > MAX_RESELECT && !all {
+            self.postponed.set(true);
+            return;
+        }
+        // Rows to select again, and the focused one, by identity; by path only
+        // where the entry itself was replaced.
+        let selected = if all { vec![] } else { self.selected_rows() };
         let focused = send(self.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
-        let focused = self.rows.borrow().get(focused as usize).map(|f| f.path.clone());
+        let focused = self.rows.borrow().get(focused as usize).cloned();
+        let mut by_entry: HashSet<*const FileEntry> = selected.iter().chain(&focused).map(Arc::as_ptr).collect();
+        let is_selected: HashSet<*const FileEntry> = selected.iter().map(Arc::as_ptr).collect();
+        let focus = focused.as_ref().map(Arc::as_ptr);
+        let mut marks: Vec<(usize, bool, bool)> = Vec::new();
+        if !by_entry.is_empty() {
+            for (i, r) in rows.iter().enumerate() {
+                let r = Arc::as_ptr(r);
+                if by_entry.remove(&r) {
+                    marks.push((i, is_selected.contains(&r), focus == Some(r)));
+                }
+            }
+        }
+        if !by_entry.is_empty() {
+            let renamed = self.renamed.take();
+            let lost: HashMap<&str, (bool, bool)> = selected
+                .iter()
+                .chain(&focused)
+                .filter(|e| by_entry.contains(&Arc::as_ptr(e)))
+                .map(|e| {
+                    let path = match &renamed {
+                        Some((old, new)) if **old == *e.path => new.as_str(),
+                        _ => &*e.path,
+                    };
+                    (path, (is_selected.contains(&Arc::as_ptr(e)), focus == Some(Arc::as_ptr(e))))
+                })
+                .collect();
+            let found = rows.iter().enumerate().filter_map(|(i, r)| lost.get(&*r.path).map(|(s, f)| (i, *s, *f)));
+            marks.extend(found);
+        }
         *self.rows.borrow_mut() = rows;
+        self.quiet.set(true);
         send(self.list, WM_SETREDRAW, 0, 0);
         self.select(None);
         let count = self.rows.borrow().len();
         send(self.list, LVM_SETITEMCOUNT, count, (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize);
-        if !selected.is_empty() || focused.is_some() {
-            let at: Vec<(usize, bool, bool)> = self
-                .rows
-                .borrow()
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (i, selected.contains(&*r.path), focused.as_ref() == Some(&r.path)))
-                .filter(|(_, s, f)| *s || *f)
-                .collect();
-            for (i, s, f) in at {
-                let bits = if s { LVIS_SELECTED.0 } else { 0 } | if f { LVIS_FOCUSED.0 } else { 0 };
-                self.set_state(i as isize, bits, bits);
-            }
+        if all {
+            self.set_state(-1, LVIS_SELECTED.0, LVIS_SELECTED.0);
+        }
+        for (i, s, f) in marks {
+            let bits = if s || all { LVIS_SELECTED.0 } else { 0 } | if f { LVIS_FOCUSED.0 } else { 0 };
+            self.set_state(i as isize, bits, bits);
         }
         send(self.list, WM_SETREDRAW, 1, 0);
+        self.quiet.set(false);
         unsafe {
             let _ = InvalidateRect(Some(self.list), None, true);
         }
@@ -471,6 +524,19 @@ impl Window {
         app().update_config(|c| (c.sort, c.sort_ascending) = (key, ascending));
         self.show_sort_arrow();
         self.submit(false);
+    }
+
+    /// Typing in the list jumps to the next name that starts that way.
+    fn find_typed(&self, f: &NMLVFINDITEMW) -> isize {
+        if f.lvfi.flags.0 & LVFI_STRING.0 == 0 || f.lvfi.psz.is_null() {
+            return -1;
+        }
+        let typed = unsafe { f.lvfi.psz.to_string() }.unwrap_or_default().to_lowercase();
+        let rows = self.rows.borrow();
+        let start = (f.iStart.max(0) as usize).min(rows.len());
+        let hit = |r: &Arc<FileEntry>| r.name().to_lowercase().starts_with(&typed);
+        let below = rows[start..].iter().position(hit).map(|i| i + start);
+        below.or_else(|| rows[..start].iter().position(hit)).map_or(-1, |i| i as isize)
     }
 
     fn fill_cell(&self, item: &mut LVITEMW) {
@@ -719,7 +785,7 @@ impl Window {
     /// Show the effect of our own file operation without waiting for the watcher.
     fn files_changed(&self, removed: Vec<String>, added: Vec<String>) {
         // Paths that still exist (a cancelled delete) are kept by listing them as added.
-        let delta = app().index.apply_batch(&ChangeBatch { removed: vec![], added: [removed, added].concat(), rescan: false });
+        let delta = app().index.apply_batch(&ChangeBatch { added: [removed, added].concat(), ..Default::default() });
         app().index_changed(delta);
         self.submit(true);
     }
@@ -737,12 +803,11 @@ impl Window {
         if !to.eq_ignore_ascii_case(&f.path) && std::path::Path::new(&to).exists() {
             return message(Some(self.hwnd), &format!("{to} already exists."));
         }
-        match std::fs::rename(&*f.path, &to) {
-            Ok(()) => {
-                app().index_changed(app().index.apply_changes(&[f.path.to_string()], vec![]));
-                self.files_changed(vec![], vec![to]);
-            }
-            Err(e) => message(Some(self.hwnd), &format!("Cannot rename {}: {e}", f.path)),
+        // The shell reports problems itself.
+        if shell::rename(self.hwnd, &f.path, &to) {
+            *self.renamed.borrow_mut() = Some((f.path.to_string(), to.clone()));
+            app().index_changed(app().index.apply_changes(&[f.path.to_string()], vec![]));
+            self.files_changed(vec![], vec![to]);
         }
     }
 
@@ -778,7 +843,7 @@ impl Window {
                 let _ = ClientToScreen(self.list, &mut at);
             }
         }
-        let own = [(OPEN, "Open"), (OPEN_PATH, "Open Path"), (COPY_FULL_PATH, "Copy Full Name to Clipboard")];
+        let own = [(OPEN_PATH, "Open Path"), (COPY_FULL_PATH, "Copy Full Name to Clipboard")];
         match shell::context_menu(self.hwnd, &paths, at, &own) {
             Ok(MenuChoice::Own(id)) => self.command(id),
             Ok(MenuChoice::Rename) => self.command(RENAME),
@@ -876,13 +941,23 @@ impl Window {
             }
             SELECT_ALL => self.set_state(-1, LVIS_SELECTED.0, LVIS_SELECTED.0),
             INVERT_SELECTION => {
-                let chosen: HashSet<String> = self.selection().into_iter().collect();
+                let count = self.rows.borrow().len();
+                let on: Vec<bool> =
+                    (0..count).map(|i| send(self.list, LVM_GETITEMSTATE, i, LVIS_SELECTED.0 as isize) != 0).collect();
+                // Change whichever rows are fewer one by one.
+                let most = on.iter().filter(|s| **s).count() * 2 < count;
+                self.quiet.set(true);
                 send(self.list, WM_SETREDRAW, 0, 0);
-                self.set_state(-1, LVIS_SELECTED.0, LVIS_SELECTED.0);
-                let off: Vec<usize> =
-                    self.rows.borrow().iter().enumerate().filter(|(_, r)| chosen.contains(&*r.path)).map(|(i, _)| i).collect();
-                off.into_iter().for_each(|i| self.set_state(i as isize, 0, LVIS_SELECTED.0));
+                self.set_state(-1, if most { LVIS_SELECTED.0 } else { 0 }, LVIS_SELECTED.0);
+                for (i, _) in on.iter().enumerate().filter(|(_, s)| **s == most) {
+                    self.set_state(i as isize, if most { 0 } else { LVIS_SELECTED.0 }, LVIS_SELECTED.0);
+                }
                 send(self.list, WM_SETREDRAW, 1, 0);
+                self.quiet.set(false);
+                unsafe {
+                    let _ = InvalidateRect(Some(self.list), None, true);
+                }
+                self.update_status();
             }
             STATUS_BAR => {
                 app().update_config(|c| c.status_bar_visible ^= true);
@@ -1001,8 +1076,16 @@ impl Window {
         match h.code {
             LVN_GETDISPINFOW => self.fill_cell(unsafe { &mut (*(lp.0 as *mut NMLVDISPINFOW)).item }),
             NM_CUSTOMDRAW => return Some(self.custom_draw(unsafe { &*(lp.0 as *const NMLVCUSTOMDRAW) }) as isize),
-            NM_DBLCLK => self.open_selected(),
-            LVN_ITEMCHANGED | LVN_ODSTATECHANGED => self.update_status(),
+            // Below the last row there is nothing to open.
+            NM_DBLCLK if unsafe { (*(lp.0 as *const NMITEMACTIVATE)).iItem } >= 0 => self.open_selected(),
+            LVN_ODFINDITEMW => return Some(self.find_typed(unsafe { &*(lp.0 as *const NMLVFINDITEMW) })),
+            LVN_ITEMCHANGED | LVN_ODSTATECHANGED if !self.quiet.get() => {
+                self.update_status();
+                if self.postponed.get() && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) as usize <= MAX_RESELECT {
+                    self.postponed.set(false);
+                    self.submit(true);
+                }
+            }
             LVN_BEGINDRAG => {
                 let _ = shell::drag(self.hwnd, &self.selection());
             }
@@ -1093,7 +1176,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_INDEX_READY => w.submit(false),
         WM_INDEX_CHANGED => {
             if !w.refresh_pending.replace(true) {
-                unsafe { SetTimer(Some(hwnd), REFRESH_TIMER, REFRESH_MS, None) };
+                // Keep the cost of a huge list below a few percent.
+                let wait = (w.took.get().as_millis() as u32 * 20).clamp(REFRESH_MS, 5 * REFRESH_MS);
+                unsafe { SetTimer(Some(hwnd), REFRESH_TIMER, wait, None) };
             }
         }
         WM_TIMER if wp.0 == REFRESH_TIMER => {
@@ -1106,7 +1191,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 w.submit(true);
             }
         }
-        WM_CONTEXTMENU => w.context_menu(lp),
+        WM_CONTEXTMENU if [w.list, w.header()].contains(&HWND(wp.0 as *mut _)) => w.context_menu(lp),
         WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
             if let Some(r) = shell::menu_message(msg, wp, lp) {
                 return r;
@@ -1138,6 +1223,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_NCDESTROY => unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let (normal, bold) = w.fonts.get();
+            let _ = DeleteObject(HGDIOBJ(normal.0));
+            let _ = DeleteObject(HGDIOBJ(bold.0));
             drop(Box::from_raw(w as *const Window as *mut Window));
             return default();
         },

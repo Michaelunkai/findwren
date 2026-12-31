@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::shell::wide;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, GetSysColorBrush};
+use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, DeleteObject, GetSysColorBrush, HGDIOBJ};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -16,8 +16,8 @@ const CHECKS: [(&str, &str); 7] = [
     ("run_in_background", "Keep running in the background when the window is closed"),
     ("show_tray_icon", "Show an icon in the notification area"),
     ("show_highlighted_search_terms", "Highlight search terms"),
-    ("run_as_admin", "Run as administrator (needed to read the NTFS index directly)"),
-    ("use_mft", "Read NTFS volumes directly"),
+    ("run_as_admin", "Use administrator rights to read the NTFS index"),
+    ("use_mft", "Read NTFS volumes directly (much faster)"),
     ("http_server_enabled", "HTTP server"),
     ("etp_server_enabled", "ETP server"),
 ];
@@ -117,16 +117,16 @@ fn accept(hwnd: HWND) -> anyhow::Result<()> {
         anyhow::bail!("Name at least one volume or folder to index.");
     }
     c.server_bindings.parse::<std::net::IpAddr>().map_err(|_| anyhow::anyhow!("`{}` is not an IP address.", c.server_bindings))?;
-    let reindex = c.index_scope() != before.index_scope() || c.use_mft != before.use_mft;
+    let reindex = c.index_scope() != before.index_scope() || c.use_mft != before.use_mft || c.run_as_admin != before.run_as_admin;
     let servers = |c: &Config| (c.http_server_enabled, c.etp_server_enabled, c.http_server_port, c.etp_server_port, c.server_bindings.clone());
-    let restart = servers(&c) != servers(&before) || c.run_as_admin != before.run_as_admin;
+    let restart = servers(&c) != servers(&before);
     app().update_config(|live| *live = c);
     refresh_tray();
     if reindex {
         app().load_index(true);
     }
     if restart {
-        message(Some(hwnd), "Server and administrator settings take effect the next time Findwren starts.");
+        message(Some(hwnd), "Server settings take effect the next time Findwren starts.");
     }
     Ok(())
 }
@@ -147,7 +147,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_COMMAND if (wp.0 & 0xFFFF) as i32 == IDCANCEL.0 => unsafe {
             let _ = DestroyWindow(hwnd);
         },
-        WM_DESTROY => OPEN.store(0, Ordering::Relaxed),
+        WM_DESTROY => unsafe {
+            OPEN.store(0, Ordering::Relaxed);
+            if let Ok(ok) = GetDlgItem(Some(hwnd), IDOK.0) {
+                let _ = DeleteObject(HGDIOBJ(SendMessageW(ok, WM_GETFONT, None, None).0 as *mut _));
+            }
+        },
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)

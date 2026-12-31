@@ -8,7 +8,7 @@ It works like [Everything](https://www.voidtools.com) by voidtools: same window,
 
 ## Use
 
-Run `findwren.exe`. The first start takes over the settings of an installed Everything (volumes, sort order, columns, window), or indexes `C:\`. It asks for administrator rights, because Windows only lets administrators read the file table; without them it walks the folders instead.
+Run `findwren.exe`. The first start takes over the settings of an installed Everything (volumes, sort order, columns, window), or indexes `C:\`. Windows only lets administrators read the file table, so Findwren asks for those rights once per start and uses them for a moment in a helper process. The window itself runs without them. If you refuse, it walks the folders instead.
 
 Closing the window leaves Findwren in the notification area. Starting it again brings the window back. File > Exit (`Ctrl+Q`) ends it.
 

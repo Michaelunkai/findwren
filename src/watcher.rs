@@ -5,7 +5,7 @@ use crate::index::{FILETIME_TO_UNIX_EPOCH, FileIndex};
 use crate::ntfs::{self, DirTree, UsnRecord};
 use anyhow::Result;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -20,6 +20,9 @@ pub struct ChangeBatch {
     pub removed: Vec<String>,
     /// Created or modified paths.
     pub added: Vec<String>,
+    /// Where the journal saw a path: volume, file reference, attributes. Used
+    /// for folders this process may not look into.
+    pub seen: HashMap<String, (char, u64, u32)>,
     /// Changes were lost; the roots must be indexed again.
     pub rescan: bool,
 }
@@ -139,8 +142,11 @@ pub fn records_to_batch(tree: &mut DirTree, records: &[UsnRecord]) -> ChangeBatc
             if removed.insert(path.clone()) {
                 batch.removed.push(path);
             }
-        } else if added.insert(path.clone()) {
-            batch.added.push(path);
+        } else {
+            batch.seen.insert(path.clone(), (tree.letter, r.frn, r.attributes));
+            if added.insert(path.clone()) {
+                batch.added.push(path);
+            }
         }
     }
     batch

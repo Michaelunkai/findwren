@@ -54,7 +54,7 @@ fn run_as_desktop_user(file: &str, args: &str, dir: &str) -> windows::core::Resu
 }
 
 fn execute(hwnd: HWND, file: &str, args: &str, dir: &str) -> Result<()> {
-    if run_as_desktop_user(file, args, dir).is_ok() {
+    if unsafe { IsUserAnAdmin() }.as_bool() && run_as_desktop_user(file, args, dir).is_ok() {
         return Ok(());
     }
     let (f, a, d) = (wide(file), wide(args), wide(dir));
@@ -142,23 +142,23 @@ pub enum MenuChoice {
     Rename,
 }
 
-/// Explorer's context menu with `own` entries on top (ids below 0x1000).
+/// Explorer's context menu plus `own` entries (ids below 0x1000).
 pub fn context_menu(hwnd: HWND, paths: &[String], at: POINT, own: &[(u32, &str)]) -> Result<MenuChoice> {
     const FIRST: u32 = 0x1000;
     unsafe {
         let menu = CreatePopupMenu()?;
-        for (i, (id, text)) in own.iter().enumerate() {
-            let t = wide(text);
-            let _ = AppendMenuW(menu, MF_STRING, *id as usize, PCWSTR(t.as_ptr()));
-            if i == 0 {
-                let _ = SetMenuDefaultItem(menu, *id, 0);
-            }
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let shell = menu_of(paths).ok();
+        let mut at_row = 0;
         if let Some(cm) = &shell {
-            let _ = cm.QueryContextMenu(menu, own.len() as u32 + 1, FIRST, 0x7FFF, CMF_CANRENAME | CMF_EXPLORE);
+            let _ = cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, CMF_CANRENAME | CMF_EXPLORE);
             OPEN_MENU.set(cm.cast().ok());
+            // Our entries follow the default one, which opens the file.
+            let default = GetMenuDefaultItem(menu, 1, GMDI_USEDISABLED);
+            at_row = if default == u32::MAX { 0 } else { default + 1 };
+        }
+        for (n, (id, text)) in own.iter().enumerate() {
+            let t = wide(text);
+            let _ = InsertMenuW(menu, at_row + n as u32, MF_BYPOSITION | MF_STRING, *id as usize, PCWSTR(t.as_ptr()));
         }
         let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None).0 as u32;
         let mut choice = MenuChoice::None;
@@ -210,6 +210,21 @@ pub fn delete(hwnd: HWND, paths: &[String], permanently: bool) {
         ..Default::default()
     };
     unsafe { SHFileOperationW(&mut op) };
+}
+
+/// Rename through the shell, which can ask for administrator rights and undo.
+pub fn rename(hwnd: HWND, from: &str, to: &str) -> bool {
+    let list = |p: &str| -> Vec<u16> { p.encode_utf16().chain([0, 0]).collect() };
+    let (from, to) = (list(from), list(to));
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_RENAME,
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR(to.as_ptr()),
+        fFlags: FOF_ALLOWUNDO.0 as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
 }
 
 // ------------------------------------------------------------------ clipboard

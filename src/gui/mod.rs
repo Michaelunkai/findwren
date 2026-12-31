@@ -36,8 +36,6 @@ pub struct Launch {
     pub hidden: bool,
     pub new_window: bool,
     pub exit: bool,
-    /// Already restarted elevated; do not try again.
-    pub elevated: bool,
 }
 
 pub(crate) struct App {
@@ -336,7 +334,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         WM_CREATE => {
             unsafe {
-                // We are elevated, Explorer is not.
+                // For when the user starts us elevated: Explorer is not.
                 let _ = ChangeWindowMessageFilterEx(hwnd, created, MSGFLT_ALLOW, None);
                 let _ = PostMessageW(Some(hwnd), created, WPARAM(0), LPARAM(0));
             }

@@ -5,7 +5,7 @@ use crate::api::{self, Request};
 use crate::config::Config;
 use crate::index::{Delta, FileIndex};
 use crate::watcher::{ChangeBatch, LiveUpdates};
-use crate::{etp, http, pipe};
+use crate::{etp, helper, http, pipe};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::net::{IpAddr, TcpListener};
@@ -17,8 +17,17 @@ pub fn build_index(roots: Vec<PathBuf>, cfg: &Config) -> Result<FileIndex> {
     let roots = if roots.is_empty() { cfg.roots.clone() } else { roots };
     let index = FileIndex::with_config(roots.clone(), cfg.exclude.clone());
     index.set_use_mft(cfg.use_mft);
+    let mut wanted = cfg.clone();
+    wanted.roots = roots.clone();
+    borrow(&wanted);
     index.build(&roots, &cfg.exclude)?;
     Ok(index)
+}
+
+fn borrow(cfg: &Config) {
+    if let Err(e) = helper::borrow_volumes(cfg) {
+        eprintln!("reading folders instead of the NTFS index: {e:#}");
+    }
 }
 
 /// Fill an empty index: from the stored file when it fits the settings, else
@@ -31,6 +40,7 @@ pub fn fill_index(index: &FileIndex, cfg: &Config) -> Result<bool> {
             return Ok(true);
         }
     }
+    borrow(cfg);
     index.build(&cfg.roots, &cfg.exclude)?;
     Ok(false)
 }
@@ -51,6 +61,7 @@ pub fn store_index(index: &FileIndex, cfg: &mut Config) -> Result<()> {
 /// Apply file system changes until the result is dropped; `changed` runs after
 /// each batch that altered the index.
 pub fn follow_changes(index: &Arc<FileIndex>, cfg: &Config, changed: impl Fn(Delta) + Send + Sync + 'static) -> Result<LiveUpdates> {
+    borrow(cfg);
     let target = Arc::clone(index);
     // Our own files change whenever they are saved.
     let own: Vec<String> = [cfg.index_file.clone(), cfg.index_file.with_extension("tmp")]

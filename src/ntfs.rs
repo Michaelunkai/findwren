@@ -10,8 +10,11 @@
 //! to 32 and 48 bytes, not the 28 and 44 bytes specified in HANDOFF section 10.
 
 use anyhow::{Result, anyhow};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
+use std::mem::ManuallyDrop;
+use std::os::windows::fs::OpenOptionsExt;
+use std::sync::{Condvar, Mutex};
 use std::os::windows::io::AsRawHandle;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
@@ -192,8 +195,47 @@ pub fn parse_usn_buffer(out: &[u8], mut sink: impl FnMut(UsnRecord)) -> (u64, us
 // ------------------------------------------------------------------ volume handle
 
 pub struct Volume {
-    file: File,
+    file: ManuallyDrop<File>,
+    /// Goes back to `LENT` instead of being closed.
+    lent: bool,
     pub letter: char,
+}
+
+/// Volume handles opened by the elevated helper for this process. Several per
+/// volume, because calls on one handle run one after the other.
+static LENT: Mutex<BTreeMap<char, Vec<File>>> = Mutex::new(BTreeMap::new());
+static RETURNED: Condvar = Condvar::new();
+/// Handles per volume: the scan threads, the tree and the journal reader.
+pub const LENT_HANDLES: usize = WORKERS as usize + 2;
+
+pub fn lend(letter: char, handles: Vec<File>) {
+    LENT.lock().unwrap().insert(letter, handles);
+}
+
+pub fn is_lent(letter: char) -> bool {
+    LENT.lock().unwrap().contains_key(&letter)
+}
+
+/// Open a volume with just enough access for the ioctls.
+pub fn open_volume(letter: char) -> Result<File> {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_READ_DATA: u32 = 1;
+    let path = format!("\\\\.\\{letter}:");
+    std::fs::OpenOptions::new()
+        .access_mode(SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA)
+        .open(&path)
+        .map_err(|e| anyhow!("cannot open {path}: {e}"))
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let file = unsafe { ManuallyDrop::take(&mut self.file) };
+        if self.lent {
+            LENT.lock().unwrap().entry(self.letter).or_default().push(file);
+            RETURNED.notify_one();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,11 +264,35 @@ pub fn is_ntfs(letter: char) -> bool {
 }
 
 impl Volume {
-    /// Needs administrator rights.
+    /// Needs administrator rights, or handles lent by the helper.
     pub fn open(letter: char) -> Result<Self> {
-        let path = format!("\\\\.\\{letter}:");
-        let file = File::open(&path).map_err(|e| anyhow!("cannot open {path}: {e}"))?;
-        Ok(Self { file, letter })
+        let lent = {
+            let mut lent = LENT.lock().unwrap();
+            // All of a volume's handles may be busy for a moment.
+            loop {
+                match lent.get_mut(&letter) {
+                    Some(free) if free.is_empty() => lent = RETURNED.wait(lent).unwrap(),
+                    Some(free) => break free.pop(),
+                    None => break None,
+                }
+            }
+        };
+        let (file, lent) = match lent {
+            Some(f) => (f, true),
+            None => (open_volume(letter)?, false),
+        };
+        Ok(Self { file: ManuallyDrop::new(file), lent, letter })
+    }
+
+    /// Size, times and tag of one record, when it still belongs to `frn`.
+    pub fn record(&self, frn: u64) -> Option<Meta> {
+        let number = frn & FRN_MASK;
+        let mut out = vec![0u8; 12 + 4096];
+        let n = self.ioctl(FSCTL_GET_NTFS_FILE_RECORD, &number.to_le_bytes(), &mut out).ok()?;
+        let (found, rec) = split_file_record(&mut out[..n])?;
+        let mut part = MftPart { first: number, meta: vec![Meta::default()], ..Default::default() };
+        part.add_record(found, rec);
+        (found == number).then(|| part.meta[0]).filter(|m| m.in_use && m.sequence == (frn >> 48) as u16)
     }
 
     /// Bytes returned, or the Win32 error code.

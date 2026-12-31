@@ -16,7 +16,8 @@ Do not switch toolchains or add `.cargo/config.toml`. To keep this folder small,
 
 | File | Contents |
 |---|---|
-| `src/main.rs` | `findwren.exe`: options, single instance, restart with administrator rights |
+| `src/main.rs` | `findwren.exe`: options, single instance |
+| `src/helper.rs` | elevated helper (`findwren.exe -lend <letters> <pid>`): opens the volumes and duplicates the handles into the process that asked |
 | `src/bin/fw.rs` | `fw.exe`: the command line |
 | `src/app.rs` | shared by both: open and store the index, live updates, servers, pipe answers |
 | `src/index.rs` | `FileEntry`, `FileIndex`, MFT and walker builds, database, sorting, `Delta` |
@@ -70,6 +71,10 @@ Deliberate differences: `fw -n` prints names only (es.exe: result limit), `path=
 
 ## Pitfalls
 
+- The window must not run elevated: Explorer refuses files dragged out of an elevated process. Hence the helper. Volume handles are pooled (`LENT`), as calls on one handle run one after the other.
+- Without elevation some folders cannot be looked into. `ChangeBatch::seen` keeps the file reference, so their changes are read from the MFT record.
+- Journal records can be outdated. `apply_batch` checks deletions on disk too; otherwise replay after a start empties folders that were deleted and created again.
+- Restoring a selection costs one call per row. Beyond `MAX_RESELECT` rows live updates wait, or select-all is used.
 - Never send Everything a query on a column it does not index (`dc:`, `da:`, `attrib:`): it reads every file and hangs.
 - `WM_TIMER` refreshes apply `Delta`s to the last result. Functions that depend on other entries (`needs_whole_index`) search again.
 - `FileEntry`s are shared as `Arc`; the window keeps its rows while the index changes.
