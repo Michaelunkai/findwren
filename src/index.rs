@@ -6,6 +6,7 @@
 //!  * a compact on-disk database with a fixed header + packed records
 
 use crate::ntfs::{self, DirTree};
+use crate::query::wildcard_match;
 use crate::watcher::ChangeBatch;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -358,6 +359,7 @@ impl FileIndex {
                 continue;
             }
             match look_up(p) {
+                Lookup::Found(raw) if raw.is_dir && is_excluded(p, &exclude) => {}
                 Lookup::Found(raw) => {
                     // A folder that was moved in arrives without events for its contents.
                     let new_folder = raw.is_dir && !raw.is_junction() && self.get(p).is_none();
@@ -376,6 +378,9 @@ impl FileIndex {
                         }
                         continue;
                     };
+                    if attributes & ntfs::FILE_ATTRIBUTE_DIRECTORY != 0 && is_excluded(p, &exclude) {
+                        continue;
+                    }
                     match ntfs::Volume::open(letter).ok().map(|v| v.record(frn)) {
                         Some(Some(m)) => added.push(from_record(p.as_str(), attributes, &m, depth_of(p))),
                         Some(None) => removed.push(p.clone()),
@@ -683,15 +688,26 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 }
 
 fn lower_excludes(exclude: &[String]) -> Vec<String> {
-    exclude.iter().map(|e| e.replace('/', "\\").to_lowercase()).collect()
+    let clean = |e: &String| e.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    exclude.iter().map(clean).filter(|e| !e.is_empty()).collect()
 }
 
-/// Contents of folders starting with an excluded prefix are not indexed.
+/// Is this very folder left out? As in Everything, an exclusion with a `\` is
+/// a full path, any other a folder name anywhere; both may hold wildcards.
 fn is_excluded(dir: &str, exclude_lower: &[String]) -> bool {
     !exclude_lower.is_empty() && {
         let lower = dir.to_lowercase();
-        exclude_lower.iter().any(|ex| lower.starts_with(ex.as_str()))
+        let name = lower.rsplit('\\').next().unwrap_or(&lower);
+        exclude_lower.iter().any(|ex| {
+            let what = if ex.contains('\\') { &lower } else { name };
+            if ex.contains(['*', '?']) { wildcard_match(what, ex) } else { what == ex }
+        })
     }
+}
+
+/// Is this folder or one above it left out?
+fn in_excluded(dir: &str, exclude_lower: &[String]) -> bool {
+    !exclude_lower.is_empty() && (is_excluded(dir, exclude_lower) || ancestors(dir).any(|a| is_excluded(a, exclude_lower)))
 }
 
 /// Enumerate one directory with the large-fetch flag NTFS search tools use.
@@ -816,16 +832,19 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..len])
 }
 
-/// Depth-first scan below `root`, skipping excluded prefixes.
+/// Depth-first scan below `root`, without excluded folders.
 fn scan_root(root: &str, depth: u32, exclude: &[String]) -> Vec<FileEntry> {
     let mut out = Vec::new();
+    if in_excluded(root, exclude) {
+        return out;
+    }
     let mut stack: Vec<(String, u32)> = vec![(root.to_string(), depth)];
     while let Some((dir, depth)) = stack.pop() {
-        if is_excluded(&dir, exclude) {
-            continue;
-        }
         let Ok(entries) = enumerate_dir(&dir) else { continue };
         for e in entries {
+            if e.is_dir && is_excluded(&e.path, exclude) {
+                continue;
+            }
             // Junctions are listed, but what is behind them belongs elsewhere.
             if e.is_dir && !e.is_junction() {
                 stack.push((e.path.clone(), depth + 1));
@@ -887,13 +906,16 @@ fn assemble(
         for (parent, name) in std::iter::once((parent, r.name.as_str())).chain(others) {
             let Some((dir, depth)) = parents.entry(parent).or_insert_with(|| {
                 let path = tree.path(parent)?;
-                let hidden = is_excluded(&path, exclude) || ancestors(&path).any(|a| is_excluded(a, exclude));
+                let hidden = in_excluded(&path, exclude);
                 let depth = depth_of(&path);
                 (!hidden).then_some((path, depth))
             }) else {
                 continue;
             };
             let path = format!("{dir}\\{name}");
+            if r.attributes & ntfs::FILE_ATTRIBUTE_DIRECTORY != 0 && is_excluded(&path, exclude) {
+                continue;
+            }
             let mut e = match known {
                 Some(m) => from_record(path, r.attributes, m, 0),
                 // Created or replaced between the two passes.
@@ -1211,7 +1233,6 @@ mod tests {
                 ("F:\\docs\\a.TXT", true, 2),
                 ("F:\\junction", false, 1),
                 ("F:\\link.txt", true, 1),
-                ("F:\\skip", false, 1),
             ]
         );
         let f = &got[2];
@@ -1259,6 +1280,33 @@ mod tests {
         let case = ChangeBatch { removed: vec![p("sub\\x.txt")], added: vec![p("sub\\X.txt")], ..Default::default() };
         idx.apply_batch(&case);
         assert!(idx.get(&p("sub\\x.txt")).is_none() && idx.get(&p("sub\\X.txt")).is_some(), "only capitals changed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Same tree and exclusions as measured on Everything 1.4.1.1032.
+    #[test]
+    fn exclusions_follow_everything() {
+        let dir = std::env::temp_dir().join(format!("findwren-exclude-{}", std::process::id()));
+        for f in ["ex1", "ex1-more", "wild_a", "wild_b", "slash", "byname", "sub\\byname", "keep\\EX1"] {
+            std::fs::create_dir_all(dir.join(f)).unwrap();
+            std::fs::write(dir.join(f).join("in.txt"), b"1").unwrap();
+        }
+        let base = dir.to_string_lossy().to_string();
+        let exclude = [format!("{base}\\EX1"), format!("{base}/wild_*"), format!("{base}\\slash\\"), "byname".into(), String::new()];
+        let idx = FileIndex::new();
+        idx.set_use_mft(false);
+        idx.build(&[dir.clone()], &exclude).unwrap();
+        let listed = |idx: &FileIndex| {
+            let all = ["ex1", "ex1\\in.txt", "ex1-more", "ex1-more\\in.txt", "wild_a", "wild_b\\in.txt", "slash", "slash\\in.txt", "byname", "sub", "sub\\byname", "sub\\byname\\in.txt", "keep\\EX1\\in.txt"];
+            all.into_iter().filter(|p| idx.get(&format!("{base}\\{p}")).is_some()).collect::<Vec<_>>()
+        };
+        let expected = ["ex1-more", "ex1-more\\in.txt", "sub", "keep\\EX1\\in.txt"];
+        assert_eq!(listed(&idx), expected);
+        // Live changes obey the same rule.
+        let added = ["ex1", "ex1\\in.txt", "wild_a", "slash", "byname", "sub\\byname\\in.txt"];
+        let batch = ChangeBatch { added: added.iter().map(|p| format!("{base}\\{p}")).collect(), ..Default::default() };
+        assert!(idx.apply_batch(&batch).is_empty());
+        assert_eq!(listed(&idx), expected);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

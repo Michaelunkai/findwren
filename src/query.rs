@@ -984,7 +984,7 @@ fn whole_word_contains(hay: &str, needle: &str) -> bool {
 
 /// Everything wildcards: `*` = zero or more chars (including `\`),
 /// `?` = exactly one char (not `\`).
-fn wildcard_match(hay: &str, pat: &str) -> bool {
+pub(crate) fn wildcard_match(hay: &str, pat: &str) -> bool {
     let h: Vec<char> = hay.chars().collect();
     let p: Vec<char> = pat.chars().collect();
     let mut hi = 0usize;

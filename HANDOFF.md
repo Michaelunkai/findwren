@@ -66,6 +66,7 @@ Result counts of 66 queries were compared on the same drive. Rules that are easy
 - `dupe:` compares names only; files and folders are separate.
 - Weekday names mean that day of the current week. Weeks start as the Windows region says.
 - Junctions and the volume itself are results; what is behind a junction is not.
+- `exclude_folders` hides the folder itself and its contents. An entry with `\` is a full path, any other a folder name anywhere; `*` and `?` work in both. `C:\a` does not hide `C:\a-b`.
 
 Deliberate differences: `fw -n` prints names only (es.exe: result limit), `path=1` in HTTP selects the path column (match the path with `match_path=1`), `dm:2days` means the last two days, and the servers speak the JSON framing of this project, so voidtools ETP clients cannot connect.
 
